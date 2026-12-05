@@ -4,9 +4,9 @@
 
 ## 安装
 
-- Greasy Fork：见脚本页面（从本仓库同步）
-- OpenUserJS：见脚本页面（从本仓库同步）
-- 直接安装：`bandori-live2d-expression-diff.user.js`
+- Greasy Fork：https://greasyfork.org/zh-CN/scripts/609232
+- OpenUserJS：https://openuserjs.org/scripts/kvassjuice/BanG_Dream!_Live2D_%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D
+- 直接安装：[bandori-live2d-expression-diff.user.js](./bandori-live2d-expression-diff.user.js)
 
 需要浏览器已安装 Tampermonkey / Violentmonkey 等用户脚本管理器。
 
