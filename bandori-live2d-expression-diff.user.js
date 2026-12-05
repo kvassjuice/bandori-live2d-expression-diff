@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.6
+// @version      3.0.7
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -2032,10 +2032,15 @@
 
   async function ensureSource(src) {
     const btn = sourceButton(src);
-    if (btn) {
-      await clickElement(btn);
-      await sleep(1000);
-    }
+    if (!btn) return;
+    // 已经是当前来源就不再点击，避免无意义地重载模型造成页面卡顿
+    const selected =
+      btn.getAttribute('aria-pressed') === 'true' ||
+      btn.getAttribute('aria-selected') === 'true' ||
+      /(^|\s)(active|selected|on)(\s|$)/.test(btn.className || '');
+    if (selected) return;
+    await clickElement(btn);
+    await sleep(1000);
   }
 
   function closePicker() {
@@ -2046,20 +2051,31 @@
     if (run.active || matching || ui.pkPick.loading) return;
     if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
     ui.picker.classList.add('open');
-    // 已加载过则保留上次的勾选状态，直接复用
-    if (ui.pkPick.chars.length) {
+    // 已有来源且加载过：保留上次勾选，直接展示
+    if (ui.pkPick.source && ui.pkPick.chars.length) {
       renderPicker();
       return;
     }
-    await loadPickerChars(ui.pkPick.source || 'gbp');
+    // 不自动选择来源：同时展示 GBP / Our Notes，等用户确认后再加载，避免无感的后台选源与卡顿
+    ui.pkPick.source = null;
+    ui.pkPick.chars = [];
+    ui.pkSrc.querySelectorAll('button').forEach((b) => b.classList.remove('on'));
+    ui.pkList.innerHTML = '<div class="pk-loading">请选择来源：Girls Band Party 或 Our Notes</div>';
+    ui.pkOk.disabled = true;
+    if (ui.pkSum) ui.pkSum.textContent = '未选择角色';
   }
 
   async function loadPickerChars(src) {
     if (ui.pkPick.loading) return;
+    const sameSource = ui.pkPick.source === src;
     ui.pkPick.loading = true;
     ui.pkPick.source = src;
-    const prev = new Map(ui.pkPick.chars.map((c) => [c.name, c]));
-    pkExpanded.clear();
+    // 同来源刷新保留勾选与已加载服装；切换来源则清空，避免跨来源串选
+    const prev = sameSource ? new Map(ui.pkPick.chars.map((c) => [c.name, c])) : new Map();
+    if (!sameSource) {
+      ui.pkPick.chars = [];
+      pkExpanded.clear();
+    }
     ui.pkSrc.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.getAttribute('data-src') === src));
     ui.pkList.innerHTML = '<div class="pk-loading">正在加载角色列表…</div>';
     ui.pkOk.disabled = true;
@@ -2237,8 +2253,8 @@
 
   function startPickerDownload() {
     const chars = ui.pkPick.chars.filter((c) => c.checked);
-    if (!chars.length) return;
     const src = ui.pkPick.source;
+    if (!chars.length || !src) return;
     const mode = ui.pkPick.mode || 'smart';
     closePicker();
     runSelection(src, chars, mode);
@@ -2845,12 +2861,18 @@
     root.getElementById('pkNone').addEventListener('click', () => pickerSelectAll(false));
     root.getElementById('pkRefresh').addEventListener('click', () => {
       if (ui.pkPick.loading) return;
-      loadPickerChars(ui.pkPick.source || 'gbp');
+      if (!ui.pkPick.source) {
+        ui.pkList.innerHTML = '<div class="pk-loading">请选择来源：Girls Band Party 或 Our Notes</div>';
+        return;
+      }
+      loadPickerChars(ui.pkPick.source);
     });
     root.getElementById('btnCollapse').addEventListener('click', () => {
       ui.panel.classList.toggle('collapsed');
       root.getElementById('btnCollapse').textContent = ui.panel.classList.contains('collapsed') ? '+' : '–';
       savePrefs();
+      // 展开后立即刷新一次状态（收起期间跳过了重树扫描）
+      if (!ui.panel.classList.contains('collapsed')) refreshStatus();
     });
     [ui.optZip, ui.optFast, ui.optDelay, ui.optPlain, ui.optZoom, ui.optOutW, ui.optOutH, ui.optTfX, ui.optTfY, ui.optTfS, ui.scopeSel].forEach((el) => el.addEventListener('change', savePrefs));
     [ui.optOutW, ui.optOutH].forEach((el) => el.addEventListener('change', syncSizePresets));
@@ -3125,7 +3147,9 @@
   }
 
   function refreshStatus() {
-    if (!ui.status || run.active) return;
+    // 后台标签页 / 面板收起时跳过：避免周期性遍历 React Fiber 树造成卡顿
+    if (!ui.status || run.active || document.hidden) return;
+    if (ui.panel.classList.contains('collapsed')) return;
     const busy = siteBatchRunning();
     let state = null;
     try {
@@ -3134,7 +3158,8 @@
       state = null;
     }
     if (!state) {
-      ui.status.textContent = '未检测到模型（请先选择角色与模型）';
+      const t = '未检测到模型（请先选择角色与模型）';
+      if (ui.status.textContent !== t) ui.status.textContent = t;
       ui.btnSmart.disabled = true;
       ui.scopeSel.disabled = true;
       ui.btnScope.disabled = true;
@@ -3142,18 +3167,22 @@
     }
     const motionN = state.motions ? Object.keys(state.motions).length : 0;
     const exprN = state.expressions.length;
-    ui.status.textContent = `${state.selectedModel || '未知模型'} · 动作 ${motionN} · 表情 ${exprN}${busy ? ' · 原站差分进行中' : ''}`;
+    const statusText = `${state.selectedModel || '未知模型'} · 动作 ${motionN} · 表情 ${exprN}${busy ? ' · 原站差分进行中' : ''}`;
+    if (ui.status.textContent !== statusText) ui.status.textContent = statusText;
     const disabled = busy || matching || motionN === 0;
     ui.btnSmart.disabled = disabled;
     ui.scopeSel.disabled = disabled;
     ui.btnScope.disabled = disabled;
     ui.btnPickChars.disabled = busy || matching;
     ui.btnPreview.disabled = busy || matching;
-    // 选项文本带上数量，选择范围一目了然
+    // 选项文本带上数量；仅在文本变化时写 DOM，减少重排
     const opts = ui.scopeSel.options;
-    opts[1].textContent = exprN ? `当前动作 × 全部表情（${exprN}）` : '当前动作（无表情）';
-    opts[2].textContent = `全部动作 × 当前表情（${motionN}）`;
-    opts[3].textContent = exprN ? `全部动作 × 全部表情（${motionN * exprN}）` : `全部动作（${motionN}）`;
+    const t1 = exprN ? `当前动作 × 全部表情（${exprN}）` : '当前动作（无表情）';
+    const t2 = `全部动作 × 当前表情（${motionN}）`;
+    const t3 = exprN ? `全部动作 × 全部表情（${motionN * exprN}）` : `全部动作（${motionN}）`;
+    if (opts[1].textContent !== t1) opts[1].textContent = t1;
+    if (opts[2].textContent !== t2) opts[2].textContent = t2;
+    if (opts[3].textContent !== t3) opts[3].textContent = t3;
   }
 
   /* ============================ 启动 ============================ */
@@ -3166,7 +3195,20 @@
     marker.style.display = 'none';
     ui.host.appendChild(marker);
     refreshStatus();
-    setInterval(refreshStatus, 800);
+    // 降低轮询频率，并在浏览器空闲时再扫描，避免页面打开时与站点渲染抢主线程
+    const tickRefresh = () => {
+      if (document.hidden) return;
+      try {
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(() => refreshStatus(), { timeout: 1500 });
+          return;
+        }
+      } catch {
+        /* 忽略 */
+      }
+      refreshStatus();
+    };
+    setInterval(tickRefresh, 1500);
   }
 
   if (document.body) init();
