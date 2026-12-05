@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.7
+// @version      3.0.8
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -836,7 +836,43 @@
 
   /* ============================ 批量执行 ============================ */
 
-  const run = { active: false, ac: null, paused: false };
+  const run = { active: false, ac: null, paused: false, currentModel: '', currentStep: '' };
+
+  // 卡死看门狗：长时间没有新图片时先告警，超时自动终止并导出已生成部分
+  function startStallWatchdog() {
+    let last = Date.now();
+    let warned = false;
+    const timer = setInterval(() => {
+      if (!run.active) return;
+      if (run.paused) {
+        last = Date.now();
+        warned = false;
+        return;
+      }
+      const idle = Date.now() - last;
+      if (idle >= 60000 && !warned) {
+        warned = true;
+        logWarn(`已 ${Math.round(idle / 1000)} 秒没有新图片，当前：${run.currentStep || '未知步骤'}，仍在等待…`);
+      }
+      if (idle >= 180000) {
+        logWarn(`已 ${Math.round(idle / 1000)} 秒无任何进展，自动终止任务（已生成部分会打包下载）`);
+        try {
+          if (run.ac) run.ac.abort();
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 5000);
+    return {
+      touch() {
+        last = Date.now();
+        warned = false;
+      },
+      stop() {
+        clearInterval(timer);
+      },
+    };
+  }
 
   // 暂停闸门：任务边界处挂起循环，保留 zip/进度/上下文；终止信号可随时打断
   async function pauseGate(signal) {
@@ -857,11 +893,12 @@
     }
     while (run.paused && !signal.aborted) await workerSleep(200);
     if (signal.aborted) throw new Error('Cancelled');
-    // 暂停期间用户可能手动换装：模型变了就终止本批，避免后续帧串到别的模型
+    // 暂停期间用户可能手动换装：与当前任务应处的模型不一致就终止，避免串图
+    const expected = run.currentModel || pausedModel;
     try {
       const nowModel = (readPageState() || {}).selectedModel || null;
-      if (pausedModel && nowModel && nowModel !== pausedModel) {
-        logWarn(`暂停期间模型已切换（${pausedModel} → ${nowModel}），已终止本批任务以防串图`);
+      if (expected && nowModel && nowModel !== expected) {
+        logWarn(`暂停期间模型已切换（${expected} → ${nowModel}），已终止本批任务以防串图`);
         throw new Error('Cancelled');
       }
     } catch (e) {
@@ -1666,6 +1703,8 @@
     let total = tasks.length;
     let zip = null;
     const loose = [];
+    const watchdog = startStallWatchdog();
+    run.currentModel = state.selectedModel || '';
 
     try {
       if (state.onReload) {
@@ -1706,6 +1745,7 @@
       for (const task of tasks) {
         await pauseGate(signal);
         if (siteBatchRunning()) throw new Error('Cancelled');
+        run.currentStep = taskLabel(task);
         setProgress(done, tasks.length, taskLabel(task));
 
         // 睡眠/挂起恢复：若单帧耗时异常（>60s），说明中途被系统挂起，
@@ -1740,6 +1780,7 @@
           else loose.push({ name: `${base}_${short}`, blob });
         }
         done++;
+        watchdog.touch();
         setProgress(done, tasks.length, taskLabel(task));
       }
 
@@ -1771,6 +1812,7 @@
       setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
     } finally {
       clearInterval(progTimer);
+      watchdog.stop();
       stopKeepAlive();
       releaseWakeLock();
       try {
@@ -1780,6 +1822,8 @@
       }
       run.active = false;
       run.paused = false;
+      run.currentModel = '';
+      run.currentStep = '';
       run.ac = null;
       setSiteBatchButtonDisabled(false);
       setTimeout(() => setRunningUI(false), 1200);
@@ -2011,16 +2055,32 @@
 
   // 等待指定模型加载完成；无表情模型同样返回（按姿势截图），超时抛错
   async function waitForModel(costumeText, signal) {
-    const deadline = Date.now() + 90000;
+    // 30 秒足够一般模型加载；缩到 90 秒会让站点异常时看起来像"卡死"
+    const deadline = Date.now() + 30000;
+    let nullSince = 0;
+    let logged = false;
     while (Date.now() < deadline) {
       if (signal.aborted) throw Error('Cancelled');
       const st = readPageState();
       if (st && st.selectedModel === costumeText && st.motions && Object.keys(st.motions).length > 0) {
         return st;
       }
+      // 舞台空了（模型被卸载/加载失败）超过 15 秒直接报错，避免长时间无响应
+      if (!st) {
+        if (!nullSince) nullSince = Date.now();
+        if (Date.now() - nullSince > 15000) {
+          throw Error('页面模型已丢失（舞台为空），请重新选择角色/模型后再继续');
+        }
+      } else {
+        nullSince = 0;
+      }
+      if (!logged) {
+        logged = true;
+        logInfo(`等待模型加载：${costumeText}`);
+      }
       await sleep(400);
     }
-    throw Error(`模型加载超时：${costumeText}`);
+    throw Error(`模型加载超时（30 秒）：${costumeText}`);
   }
 
   /* ===================== 角色/服装勾选下载 ===================== */
@@ -2277,6 +2337,7 @@
     setSiteBatchButtonDisabled(true);
     const progTimer = setInterval(() => setSiteBatchButtonDisabled(true), 500);
     let done = 0;
+    const watchdog = startStallWatchdog();
 
     try {
       await ensureSource(source);
@@ -2326,6 +2387,10 @@
           logInfo(`角色「${c.name}」：准备截取 ${costumes.length} 套服装`);
           for (const cname of costumes) {
             await pauseGate(signal);
+            run.currentModel = cname;
+            run.currentStep = cname;
+            setProgress(done, 0, `等待模型：${cname}`);
+            watchdog.touch();
             try {
               const ctNow = costumeSelectTrigger();
               await selectDropdownOption(ctNow, cname, { tries: 5, retryDelay: 700 });
@@ -2402,9 +2467,11 @@
                   costumeAdded += 1;
                 }
                 setProgress(++done, 0, folder);
+                watchdog.touch();
               }
               logInfo(`角色「${c.name}」/ 服装「${cname}」：${costumeFiles} 张`);
               if (!costumeFiles) logWarn(`服装「${cname}」未生成任何图片`);
+              watchdog.touch();
             } catch (e) {
               if (e && e.message === 'Cancelled') throw e;
               failed.push(`${cname}：${e.message || e}`);
@@ -2447,11 +2514,14 @@
       setProgress(done, 0, packaged ? '已终止 · 部分结果已导出' : '已终止');
     } finally {
       clearInterval(progTimer);
+      watchdog.stop();
       stopKeepAlive();
       releaseWakeLock();
       try { readPageState()?.handle?.internalReset?.(); } catch { /* 忽略 */ }
       run.active = false;
       run.paused = false;
+      run.currentModel = '';
+      run.currentStep = '';
       run.ac = null;
       setSiteBatchButtonDisabled(false);
       setTimeout(() => setRunningUI(false), 1200);
