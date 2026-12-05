@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.8
+// @version      3.0.9
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1943,6 +1943,12 @@
   // 打开下拉并等待选项真正渲染，避免固定 400ms 抓到空列表
   async function openDropdown(trigger, waitMs = 2500) {
     if (!trigger) return [];
+    // 触发按钮可能在视口外：先滚动到可见，避免点空
+    try {
+      await scrollIntoViewSafe(trigger, 1000);
+    } catch {
+      /* 忽略 */
+    }
     await clickElement(trigger);
     const deadline = Date.now() + waitMs;
     let opts = [];
@@ -1973,15 +1979,64 @@
     });
   };
 
+  // 向上找到最近的可滚动祖先（下拉真正的滚动容器可能不是 listbox 本身）
+  function findScrollable(el) {
+    let n = el && el.parentElement;
+    while (n && n !== document.body && n !== document.documentElement) {
+      try {
+        const view = document.defaultView || window;
+        const s = view.getComputedStyle(n);
+        if (/(auto|scroll|overlay)/.test(s.overflowY || '') && n.scrollHeight > n.clientHeight + 2) return n;
+      } catch {
+        /* 忽略 */
+      }
+      n = n.parentElement;
+    }
+    return null;
+  }
+
+  // 把元素滚动到可视区域：优先原生 scrollIntoView，再按容器分段校正，带超时与稳定检测
+  async function scrollIntoViewSafe(el, timeoutMs = 1200) {
+    if (!el) return false;
+    try {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    } catch {
+      /* 忽略 */
+    }
+    const box = findScrollable(el);
+    if (!box) return true;
+    const deadline = Date.now() + timeoutMs;
+    let last = -1;
+    let stable = 0;
+    while (Date.now() < deadline) {
+      const r = el.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      if (r.top >= br.top - 2 && r.bottom <= br.bottom + 2) return true;
+      const step = Math.max(40, Math.floor(box.clientHeight * 0.8));
+      box.scrollTop += r.top < br.top ? -step : step;
+      await workerSleep(50);
+      if (box.scrollTop === last) {
+        if (++stable >= 3) break;
+      } else {
+        stable = 0;
+        last = box.scrollTop;
+      }
+    }
+    return false;
+  }
+
   // 读取下拉所有选项，兼顾性能：
   // - 选项已全部在 DOM（列表不可滚动）时，只读一次，完全不滚动；
-  // - 仅当列表可滚动时才按屏高分段向下步进，每段读一次，到底即停并限制步数；
+  // - 仅当列表可滚动（含父级滚动容器）时才按屏高分段向下步进，每段读一次，到底即停并限制步数；
   // - 结束后恢复原来的滚动位置，不干扰用户后续操作。
   async function collectOptionTexts(maxMs = 3000) {
     const seen = new Set();
     readVisibleOptionTexts(seen);
-    const box = document.querySelector('[role="listbox"]');
-    if (!box || box.scrollHeight <= box.clientHeight + 2) return Array.from(seen);
+    const listbox = document.querySelector('[role="listbox"]');
+    const anchor = listbox || document.querySelector('[role="option"]');
+    let box = anchor ? findScrollable(anchor) : null;
+    if (!box && anchor && anchor.scrollHeight > anchor.clientHeight + 2) box = anchor;
+    if (!box) return Array.from(seen);
 
     const origTop = box.scrollTop;
     const start = Date.now();
@@ -2033,9 +2088,23 @@
         opt = Array.from(document.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
       }
       if (opt) {
+        // 选项可能在滚动容器外：先滚到可见再点击，并校验是否真的选中
+        try {
+          const okScroll = await scrollIntoViewSafe(opt, 1000);
+          if (!okScroll) logWarn(`选项「${text}」未能滚动到可视区域，继续尝试点击`);
+        } catch {
+          /* 忽略 */
+        }
         await clickElement(opt);
-        await sleep(300);
-        return;
+        await sleep(260);
+        const stillOpen = !!document.querySelector('[role="option"]');
+        const txt = (trigger.textContent || '').trim();
+        const matched = txt && (txt.includes(text) || text.includes(txt));
+        if (!stillOpen || matched) return;
+        logWarn(`选择「${text}」未生效，重试 ${i + 1}/${tries}`);
+        closeDropdown();
+        if (i < tries - 1) await workerSleep(opts.retryDelay || 600);
+        continue;
       }
       closeDropdown();
       if (i < tries - 1) await workerSleep(opts.retryDelay || 600);
