@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.1
+// @version      3.0.2
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1781,7 +1781,8 @@
   }
 
   const optionText = (o) => (o.textContent || '').trim();
-  const isPlaceholderText = (t) => !t || t === '---' || /请选择|未找到|加载中|loading/i.test(t);
+  // 占位项：'---'、'未收录角色/模型'、加载提示等，均不属于可截取条目
+  const isPlaceholderText = (t) => !t || t === '---' || /请选择|未找到|未收录|加载中|loading/i.test(t);
 
   // 读取当前下拉的所有选项：边读边滚动，兼容懒加载 / 虚拟滚动 / 分页加载 / 隐藏条目
   async function collectOptionTexts(maxMs = 4000) {
