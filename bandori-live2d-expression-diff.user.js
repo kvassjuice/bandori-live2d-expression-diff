@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.2
+// @version      3.0.3
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1784,31 +1784,53 @@
   // 占位项：'---'、'未收录角色/模型'、加载提示等，均不属于可截取条目
   const isPlaceholderText = (t) => !t || t === '---' || /请选择|未找到|未收录|加载中|loading/i.test(t);
 
-  // 读取当前下拉的所有选项：边读边滚动，兼容懒加载 / 虚拟滚动 / 分页加载 / 隐藏条目
-  async function collectOptionTexts(maxMs = 4000) {
+  // 下拉读取串行化：避免多个流程同时开关下拉、互相抢滚动导致卡顿
+  let optionTaskChain = Promise.resolve();
+  function withOptionLock(fn) {
+    const task = optionTaskChain.then(fn, fn);
+    optionTaskChain = task.then(() => {}, () => {});
+    return task;
+  }
+
+  const readVisibleOptionTexts = (seen) => {
+    document.querySelectorAll('[role="option"]').forEach((o) => {
+      const t = optionText(o);
+      if (!isPlaceholderText(t)) seen.add(t);
+    });
+  };
+
+  // 读取下拉所有选项，兼顾性能：
+  // - 选项已全部在 DOM（列表不可滚动）时，只读一次，完全不滚动；
+  // - 仅当列表可滚动时才按屏高分段向下步进，每段读一次，到底即停并限制步数；
+  // - 结束后恢复原来的滚动位置，不干扰用户后续操作。
+  async function collectOptionTexts(maxMs = 3000) {
     const seen = new Set();
+    readVisibleOptionTexts(seen);
+    const box = document.querySelector('[role="listbox"]');
+    if (!box || box.scrollHeight <= box.clientHeight + 2) return Array.from(seen);
+
+    const origTop = box.scrollTop;
     const start = Date.now();
-    let last = 0;
-    let stableMs = 0;
-    while (Date.now() - start < maxMs) {
-      document.querySelectorAll('[role="option"]').forEach((o) => {
-        const t = optionText(o);
-        if (!isPlaceholderText(t)) seen.add(t);
-      });
-      // 滚到底部触发虚拟列表渲染 / 分页加载；外层 popper 容器也滚一遍
-      const box = document.querySelector('[role="listbox"]');
-      if (box) {
-        box.scrollTop = box.scrollHeight;
-        const wrap = box.closest('[data-radix-popper-content-wrapper]');
-        if (wrap && wrap.scrollHeight > wrap.clientHeight) wrap.scrollTop = wrap.scrollHeight;
+    let steps = 0;
+    let lastCount = seen.size;
+    let stable = 0;
+    try {
+      while (Date.now() - start < maxMs && steps < 30) {
+        if (box.scrollTop + box.clientHeight >= box.scrollHeight - 2) break; // 已到底
+        const step = Math.max(40, Math.floor(box.clientHeight * 0.8));
+        box.scrollTop = Math.min(box.scrollHeight, box.scrollTop + step);
+        await workerSleep(60);
+        readVisibleOptionTexts(seen);
+        if (seen.size === lastCount) stable += 1;
+        else {
+          stable = 0;
+          lastCount = seen.size;
+        }
+        if (stable >= 4 && box.scrollTop + box.clientHeight >= box.scrollHeight - 2) break;
+        steps += 1;
       }
-      if (seen.size === last) stableMs += 150;
-      else {
-        stableMs = 0;
-        last = seen.size;
-      }
-      if (seen.size > 0 && stableMs >= 600) break;
-      await workerSleep(150);
+    } finally {
+      try { box.scrollTop = origTop; } catch { /* 忽略 */ }
     }
     return Array.from(seen);
   }
@@ -1817,36 +1839,44 @@
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   }
 
-  // 读取下拉的全部选项文本（角色/服装），过滤占位项并去重
-  async function readDropdownOptions(trigger, opts = {}) {
+  async function readOptionsUnlocked(trigger, opts = {}) {
     if (!trigger) return [];
     await openDropdown(trigger);
-    const texts = await collectOptionTexts(opts.maxMs || 4000);
+    const texts = await collectOptionTexts(opts.maxMs || 3000);
     closeDropdown();
-    await sleep(180);
+    await workerSleep(160);
     return texts;
   }
 
-  // 选中指定文本的选项；列表可能还在加载，支持多次重试
-  async function selectDropdownOption(trigger, text, opts = {}) {
+  // 选中指定文本的选项；列表可能还在加载，支持多次重试（循环重试，避免嵌套加锁）
+  async function selectOptionUnlocked(trigger, text, opts = {}) {
     const tries = Math.max(1, opts.tries || 1);
-    const list = await openDropdown(trigger);
-    let opt = list.find((o) => optionText(o) === text);
-    if (!opt) {
-      // 选项可能尚未渲染完：滚动收集后再找一次
-      await collectOptionTexts(2500);
-      opt = Array.from(document.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
-    }
-    if (!opt) {
-      closeDropdown();
-      if (tries > 1) {
-        await workerSleep(opts.retryDelay || 600);
-        return selectDropdownOption(trigger, text, { ...opts, tries: tries - 1 });
+    for (let i = 0; i < tries; i++) {
+      const list = await openDropdown(trigger);
+      let opt = list.find((o) => optionText(o) === text);
+      if (!opt) {
+        await collectOptionTexts(2000);
+        opt = Array.from(document.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
       }
-      throw Error(`未找到选项：${text}`);
+      if (opt) {
+        await clickElement(opt);
+        await sleep(300);
+        return;
+      }
+      closeDropdown();
+      if (i < tries - 1) await workerSleep(opts.retryDelay || 600);
     }
-    await clickElement(opt);
-    await sleep(300);
+    throw Error(`未找到选项：${text}`);
+  }
+
+  // 读取下拉的全部选项文本（角色/服装），过滤占位项并去重
+  async function readDropdownOptions(trigger, opts = {}) {
+    return withOptionLock(() => readOptionsUnlocked(trigger, opts));
+  }
+
+  // 选中下拉选项（串行执行，避免与其它读列表流程交错）
+  async function selectDropdownOption(trigger, text, opts = {}) {
+    return withOptionLock(() => selectOptionUnlocked(trigger, text, opts));
   }
 
   // 等待指定模型加载完成；无表情模型同样返回（按姿势截图），超时抛错
