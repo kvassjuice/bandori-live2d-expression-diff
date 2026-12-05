@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      2.7.2
+// @version      2.7.3
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.1 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -663,17 +663,21 @@
     };
   }
 
-  // 由头部度量计算缩放：发脸宽度归一化到画面短边的 50%，发顶距顶部 8%，头部水平居中。
-  // 所有截图路径共用这一条尺寸规则，保证整批人物大小完全一致；
-  // 输出构图对齐参考样式——人物更大、顶部留少量空隙、躯干延伸到画面底边（无底部空白）。
-  const TOP_MARGIN = 0.08;
+  // 由头部度量计算缩放：发脸宽度至少占画面短边 50%，并纵向铺满——发顶只留 0.3%，
+  // 轮廓底边正好落在画布底边（多余部分裁切）。所有截图路径共用这一条规则，
+  // 保证整批人物大小一致、顶部留白极小且底部无空白。
+  const TOP_MARGIN = 0.003;
   const HEAD_TARGET = 0.5;
   function headZoomFromHead(sil, sizeW, sizeH) {
     if (!sil || !sil.headW) return null;
     const w = Number(sizeW) || 200;
     const h = Number(sizeH) || w;
     const base = Math.min(w, h);
-    const s = clamp((base * HEAD_TARGET) / sil.headW, 0.02, 32);
+    const sHead = clamp((base * HEAD_TARGET) / sil.headW, 0.02, 32);
+    // 纵向铺满所需缩放：让轮廓高度恰好填满 (画布高 - 顶部留白)
+    const silH = sil.bottom - sil.top;
+    const sFill = silH > 0 ? (h * (1 - TOP_MARGIN)) / silH : 0;
+    const s = clamp(Math.max(sHead, sFill), 0.02, 32);
     return { s, cx: sil.headCx, top: sil.top, bottom: sil.bottom };
   }
 
