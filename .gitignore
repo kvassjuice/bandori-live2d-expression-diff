@@ -3,3 +3,4 @@ logo/
 
 # 发布产物
 *.zip
+release/

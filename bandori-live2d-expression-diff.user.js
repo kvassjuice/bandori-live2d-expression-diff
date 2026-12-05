@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      2.7.3
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.1 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.0.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -947,9 +947,9 @@
     }
   }
 
-  // 快速模式的额外等待间隔（秒 → 毫秒）：0.001–10 秒，默认 0.1 秒
+  // 快速模式的额外等待间隔（秒 → 毫秒）：0.001–10 秒，默认 0.01 秒
   function fastDelayMs() {
-    return clamp(Math.round((Number(ui.optDelay.value) || 0.1) * 1000), 1, 10000);
+    return clamp(Math.round((Number(ui.optDelay.value) || 0.01) * 1000), 1, 10000);
   }
 
   // 读取动作时长：解析站点资源里的 .mtn / .motion3.json（按模型缓存）
@@ -2154,7 +2154,7 @@
         JSON.stringify({
           zip: ui.optZip.checked,
           fast: ui.optFast.checked,
-          delay: Number(ui.optDelay.value) || 0.1,
+          delay: Number(ui.optDelay.value) || 0.01,
           plain: ui.optPlain.checked,
           zoom: ui.optZoom.checked,
           outW: ui.optOutW.value,
@@ -2359,7 +2359,7 @@
             </div>
             <label class="size-row" title="在自动构图基础上偏移和缩放：X / Y 为像素，缩放为百分比">微调 X <input type="number" id="optTfX" class="num sm" value="0" min="-2000" max="2000" step="5"> Y <input type="number" id="optTfY" class="num sm" value="0" min="-2000" max="2000" step="5"> 缩放 <input type="number" id="optTfS" class="num sm" value="100" min="10" max="400" step="5"> %</label>
             <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
-            <label><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.1" min="0.001" max="10" step="any"> 秒）</label>
+            <label><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.01" min="0.001" max="10" step="any"> 秒）</label>
             <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
             <label><input type="checkbox" id="optZoom" checked> 自动构图（半身）</label>
           </div>
@@ -2466,7 +2466,7 @@
     if (typeof prefs.fast === 'boolean') ui.optFast.checked = prefs.fast;
     if (prefs.delay) {
       let d = prefs.delay > 20 ? prefs.delay / 1000 : Number(prefs.delay);
-      if (!Number.isFinite(d)) d = 0.1;
+      if (!Number.isFinite(d)) d = 0.01;
       ui.optDelay.value = String(clamp(d, 0.001, 10));
     }
     if (typeof prefs.plain === 'boolean') ui.optPlain.checked = prefs.plain;
