@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.0
+// @version      3.0.1
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -51,6 +51,14 @@
   }
   const sanitize = (s) => (s ? String(s).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '') : '');
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  // 统一日志埋点：便于排查批量截取漏项
+  const logInfo = (...a) => {
+    try { console.info('[表情差分助手]', ...a); } catch { /* 忽略 */ }
+  };
+  const logWarn = (...a) => {
+    try { console.warn('[表情差分助手]', ...a); } catch { /* 忽略 */ }
+  };
 
   function downloadBlob(blob, name) {
     const url = URL.createObjectURL(blob);
@@ -1750,6 +1758,7 @@
     return Array.from(document.querySelectorAll('button[role="combobox"][data-slot="select-trigger"]'))
       .filter((b) => !/×/.test((b.textContent || '').trim()));
   }
+
   function charSelectTrigger() {
     return orderedSelectTriggers()[0] || null;
   }
@@ -1757,31 +1766,84 @@
     return orderedSelectTriggers()[1] || null;
   }
 
-  async function openDropdown(trigger) {
+  // 打开下拉并等待选项真正渲染，避免固定 400ms 抓到空列表
+  async function openDropdown(trigger, waitMs = 2500) {
+    if (!trigger) return [];
     await clickElement(trigger);
-    await sleep(400);
-    return Array.from(document.querySelectorAll('[role="option"]'));
+    const deadline = Date.now() + waitMs;
+    let opts = [];
+    while (Date.now() < deadline) {
+      opts = Array.from(document.querySelectorAll('[role="option"]'));
+      if (opts.length) break;
+      await workerSleep(120);
+    }
+    return opts;
+  }
+
+  const optionText = (o) => (o.textContent || '').trim();
+  const isPlaceholderText = (t) => !t || t === '---' || /请选择|未找到|加载中|loading/i.test(t);
+
+  // 读取当前下拉的所有选项：边读边滚动，兼容懒加载 / 虚拟滚动 / 分页加载 / 隐藏条目
+  async function collectOptionTexts(maxMs = 4000) {
+    const seen = new Set();
+    const start = Date.now();
+    let last = 0;
+    let stableMs = 0;
+    while (Date.now() - start < maxMs) {
+      document.querySelectorAll('[role="option"]').forEach((o) => {
+        const t = optionText(o);
+        if (!isPlaceholderText(t)) seen.add(t);
+      });
+      // 滚到底部触发虚拟列表渲染 / 分页加载；外层 popper 容器也滚一遍
+      const box = document.querySelector('[role="listbox"]');
+      if (box) {
+        box.scrollTop = box.scrollHeight;
+        const wrap = box.closest('[data-radix-popper-content-wrapper]');
+        if (wrap && wrap.scrollHeight > wrap.clientHeight) wrap.scrollTop = wrap.scrollHeight;
+      }
+      if (seen.size === last) stableMs += 150;
+      else {
+        stableMs = 0;
+        last = seen.size;
+      }
+      if (seen.size > 0 && stableMs >= 600) break;
+      await workerSleep(150);
+    }
+    return Array.from(seen);
   }
 
   function closeDropdown() {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   }
 
-  // 读取下拉的全部选项文本（服装/角色），过滤占位项
-  async function readDropdownOptions(trigger) {
-    const opts = await openDropdown(trigger);
-    const texts = opts
-      .map((o) => (o.textContent || '').trim())
-      .filter((t) => t && t !== '---' && !/请选择|未找到|加载/.test(t));
+  // 读取下拉的全部选项文本（角色/服装），过滤占位项并去重
+  async function readDropdownOptions(trigger, opts = {}) {
+    if (!trigger) return [];
+    await openDropdown(trigger);
+    const texts = await collectOptionTexts(opts.maxMs || 4000);
     closeDropdown();
-    await sleep(200);
+    await sleep(180);
     return texts;
   }
 
-  async function selectDropdownOption(trigger, text) {
-    const opts = await openDropdown(trigger);
-    const opt = opts.find((o) => (o.textContent || '').trim() === text);
-    if (!opt) { closeDropdown(); throw Error(`未找到选项：${text}`); }
+  // 选中指定文本的选项；列表可能还在加载，支持多次重试
+  async function selectDropdownOption(trigger, text, opts = {}) {
+    const tries = Math.max(1, opts.tries || 1);
+    const list = await openDropdown(trigger);
+    let opt = list.find((o) => optionText(o) === text);
+    if (!opt) {
+      // 选项可能尚未渲染完：滚动收集后再找一次
+      await collectOptionTexts(2500);
+      opt = Array.from(document.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
+    }
+    if (!opt) {
+      closeDropdown();
+      if (tries > 1) {
+        await workerSleep(opts.retryDelay || 600);
+        return selectDropdownOption(trigger, text, { ...opts, tries: tries - 1 });
+      }
+      throw Error(`未找到选项：${text}`);
+    }
     await clickElement(opt);
     await sleep(300);
   }
@@ -1835,7 +1897,7 @@
     if (ui.pkPick.loading) return;
     ui.pkPick.loading = true;
     ui.pkPick.source = src;
-    ui.pkPick.chars = [];
+    const prev = new Map(ui.pkPick.chars.map((c) => [c.name, c]));
     pkExpanded.clear();
     ui.pkSrc.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.getAttribute('data-src') === src));
     ui.pkList.innerHTML = '<div class="pk-loading">正在加载角色列表…</div>';
@@ -1844,11 +1906,21 @@
       await ensureSource(src);
       const charTrigger = charSelectTrigger();
       if (!charTrigger) throw Error('未找到角色下拉框');
-      const names = await readDropdownOptions(charTrigger);
-      ui.pkPick.chars = names.map((n) => ({ name: n, checked: false, costumes: null }));
+      // 动态加载/分页：空列表时重试，避免只读到占位项
+      let names = [];
+      for (let attempt = 0; attempt < 3 && !names.length; attempt++) {
+        if (attempt) await workerSleep(700);
+        names = await readDropdownOptions(charTrigger, { maxMs: 6000 });
+      }
+      names = [...new Set(names)];
+      if (!names.length) throw Error('角色列表为空（下拉未加载出选项）');
+      // 重新加载时保留已有勾选/已加载的服装，避免刷新丢失选择
+      ui.pkPick.chars = names.map((n) => prev.get(n) || { name: n, checked: false, costumes: null });
+      logInfo(`角色列表加载完成：${names.length} 个角色`);
       renderPicker();
     } catch (e) {
       ui.pkList.textContent = '加载失败：' + (e.message || e);
+      logWarn('加载角色列表失败：', e && e.message ? e.message : e);
     } finally {
       ui.pkPick.loading = false;
     }
@@ -1857,13 +1929,21 @@
   async function loadCostumesFor(c) {
     try {
       const charTrigger = charSelectTrigger();
-      await selectDropdownOption(charTrigger, c.name);
-      await sleep(800);
-      const costTrigger = costumeSelectTrigger();
-      const list = costTrigger ? await readDropdownOptions(costTrigger) : [];
-      c.costumes = list.map((n) => ({ name: n, checked: c.checked }));
-    } catch {
+      if (!charTrigger) throw Error('未找到角色下拉框');
+      await selectDropdownOption(charTrigger, c.name, { tries: 3 });
+      // 服装列表随角色异步加载：多轮读取，直到拿到非空结果
+      let list = [];
+      for (let attempt = 0; attempt < 3 && !list.length; attempt++) {
+        if (attempt) await workerSleep(700);
+        const costTrigger = costumeSelectTrigger();
+        list = costTrigger ? await readDropdownOptions(costTrigger, { maxMs: 6000 }) : [];
+      }
+      c.costumes = [...new Set(list)].map((n) => ({ name: n, checked: c.checked }));
+      if (c.costumes.length) logInfo(`角色「${c.name}」读取到 ${c.costumes.length} 套服装`);
+      else logWarn(`角色「${c.name}」未读取到服装（可能是无服装模型）`);
+    } catch (e) {
       c.costumes = [];
+      logWarn(`读取角色「${c.name}」服装失败：${e && e.message ? e.message : e}`);
     }
   }
 
@@ -1985,11 +2065,13 @@
   }
 
   function pickerSelectAll(on) {
+    if (ui.pkPick.loading) return;
     for (const c of ui.pkPick.chars) {
       c.checked = on;
       if (c.costumes) for (const co of c.costumes) co.checked = on;
     }
     renderPicker();
+    logInfo(`全选操作：${ui.pkPick.chars.filter((c) => c.checked).length}/${ui.pkPick.chars.length} 个角色`);
   }
 
   function startPickerDownload() {
@@ -2029,16 +2111,31 @@
       for (const c of charSelections) {
         await pauseGate(signal);
         try {
-          await selectDropdownOption(charTrigger, c.name);
+          await selectDropdownOption(charTrigger, c.name, { tries: 3 });
           await sleep(600);
-          const costumes = c.costumes
-            ? c.costumes.filter((x) => x.checked).map((x) => x.name)
-            : await readDropdownOptions(costTrigger);
-          if (!costumes.length) continue;
+          // 已展开并加载过：用勾选结果；否则重新读取（多轮重试），避免加载未完成就误判为空
+          let costumes = [];
+          if (c.costumes && c.costumes.length) {
+            costumes = c.costumes.filter((x) => x.checked).map((x) => x.name);
+          } else {
+            for (let attempt = 0; attempt < 3 && !costumes.length; attempt++) {
+              if (attempt) await workerSleep(800);
+              const ct = costumeSelectTrigger();
+              costumes = ct ? await readDropdownOptions(ct, { maxMs: 6000 }) : [];
+            }
+          }
+          costumes = [...new Set(costumes)];
+          if (!costumes.length) {
+            logWarn(`角色「${c.name}」没有可截取的服装，已跳过`);
+            failed.push(`${c.name}：未发现服装`);
+            continue;
+          }
+          logInfo(`角色「${c.name}」：准备截取 ${costumes.length} 套服装`);
           for (const cname of costumes) {
             await pauseGate(signal);
             try {
-              await selectDropdownOption(costTrigger, cname);
+              const ctNow = costumeSelectTrigger();
+              await selectDropdownOption(ctNow, cname, { tries: 5, retryDelay: 700 });
               const state = await waitForModel(cname, signal);
               // 每套服装加载后重新挂载保活泵：换模型会销毁旧的 PIXI app，
               // 只在开始时启动一次会导致 keepAlive 挂在失效的 app 上（或根本没启动），
@@ -2092,11 +2189,13 @@
             } catch (e) {
               if (e && e.message === 'Cancelled') throw e;
               failed.push(`${cname}：${e.message || e}`);
+              logWarn(`服装「${cname}」截取失败：${e && e.message ? e.message : e}`);
             }
           }
         } catch (e) {
           if (e && e.message === 'Cancelled') throw e;
           failed.push(`${c.name}：${e.message || e}`);
+          logWarn(`角色「${c.name}」处理失败：${e && e.message ? e.message : e}`);
         }
       }
 
@@ -2105,6 +2204,7 @@
       downloadBlob(out, '勾选角色服装差分.zip');
       const notes = failed.length ? `失败 ${failed.length} 项` : '';
       setProgress(done, 0, `完成${notes ? '（' + notes + '）' : ''}`);
+      logInfo(`批量完成：共生成 ${done} 张，角色 ${charSelections.length} 个，失败 ${failed.length} 项`);
       if (failed.length) console.warn('[表情差分助手] 失败项：', failed);
     } catch (err) {
       if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') { console.error('[表情差分助手]', err); alert('生成失败：' + (err.message || err)); }
@@ -2403,6 +2503,7 @@
           <div class="pk-tools">
             <button id="pkAll">全选</button>
             <button id="pkNone">清空</button>
+            <button id="pkRefresh">刷新列表</button>
           </div>
           <div class="pk-list" id="pkList"></div>
           <div class="pk-sum" id="pkSum"></div>
@@ -2533,6 +2634,10 @@
     });
     root.getElementById('pkAll').addEventListener('click', () => pickerSelectAll(true));
     root.getElementById('pkNone').addEventListener('click', () => pickerSelectAll(false));
+    root.getElementById('pkRefresh').addEventListener('click', () => {
+      if (ui.pkPick.loading) return;
+      loadPickerChars(ui.pkPick.source || 'gbp');
+    });
     root.getElementById('btnCollapse').addEventListener('click', () => {
       ui.panel.classList.toggle('collapsed');
       root.getElementById('btnCollapse').textContent = ui.panel.classList.contains('collapsed') ? '+' : '–';
