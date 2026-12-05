@@ -1,0 +1,2849 @@
+// ==UserScript==
+// @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
+// @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
+// @version      2.7.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.1 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @author       kvassjuice
+// @match        https://live2d.haneoka.org/*
+// @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
+// @supportURL   https://github.com/kvassjuice/bandori-live2d-expression-diff/issues
+// @updateURL    https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
+// @downloadURL  https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
+// @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
+// @grant        none
+// @run-at       document-idle
+// @license      MIT
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  /* ============================ 通用工具 ============================ */
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // 后台标签页会节流主线程 setTimeout（≥1s）。用 Worker 计时保证切换标签页后仍按真实时间推进。
+  let sleepWorker = null;
+  let sleepSeq = 0;
+  const sleepCbs = new Map();
+  function workerSleep(ms) {
+    if (typeof Worker === 'undefined') return sleep(ms);
+    if (!sleepWorker) {
+      try {
+        const code = 'self.onmessage=e=>{const{id,ms}=e.data;setTimeout(()=>self.postMessage(id),ms)};';
+        sleepWorker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        sleepWorker.onmessage = (e) => {
+          const cb = sleepCbs.get(e.data);
+          if (cb) {
+            sleepCbs.delete(e.data);
+            cb();
+          }
+        };
+      } catch {
+        return sleep(ms);
+      }
+    }
+    return new Promise((resolve) => {
+      const id = ++sleepSeq;
+      sleepCbs.set(id, resolve);
+      sleepWorker.postMessage({ id, ms });
+    });
+  }
+  const sanitize = (s) => (s ? String(s).replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '') : '');
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  function downloadBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  /* ================= 背景解析（与原站逻辑保持一致） ================= */
+  /* == engine start == */
+
+  const GRADIENT_PRESET_ID = 'id-photo-blue-white-gradient';
+  const CUSTOM_BG_PREFIX = 'custom-bg:';
+
+  function normHex(hex, fallback = '#ffffff') {
+    if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(hex || '')) return fallback;
+    if (hex.length === 4) {
+      const [r, g, b] = [hex[1], hex[2], hex[3]];
+      return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    return hex.toLowerCase();
+  }
+
+  function hexToRgb(hex, fallback = '#ffffff') {
+    const s = normHex(hex, fallback).slice(1);
+    return {
+      r: Number.parseInt(s.slice(0, 2), 16),
+      g: Number.parseInt(s.slice(2, 4), 16),
+      b: Number.parseInt(s.slice(4, 6), 16),
+    };
+  }
+
+  function rgba(hex, alpha) {
+    const { r, g, b } = hexToRgb(hex);
+    const a = clamp((alpha || 0) / 100, 0, 1);
+    return `rgba(${r}, ${g}, ${b}, ${a})`;
+  }
+
+  const BG_DIRECTIONS = ['to bottom', 'to right', 'to top', 'to left', 'to bottom right', 'to top left', 'to top right', 'to bottom left'];
+
+  function normalizeCustomBg(obj = {}) {
+    return {
+      primary: normHex(obj.primary, '#e5004f'),
+      alpha: clamp(Number.parseInt(obj.alpha, 10) || 0, 0, 100),
+      gradient: !!obj.gradient,
+      secondary: normHex(obj.secondary, '#ffffff'),
+      secondaryAlpha: clamp(Number.parseInt(obj.secondaryAlpha, 10) || 0, 0, 100),
+      direction: BG_DIRECTIONS.includes(obj.direction) ? obj.direction : 'to bottom',
+    };
+  }
+
+  function parseCustomBgValue(value) {
+    if (!value || typeof value !== 'string' || !value.startsWith(CUSTOM_BG_PREFIX)) return null;
+    try {
+      return normalizeCustomBg(JSON.parse(decodeURIComponent(value.slice(CUSTOM_BG_PREFIX.length))));
+    } catch {
+      return null;
+    }
+  }
+
+  function parseBackground(value) {
+    if (!value || value === 'transparent') return { type: 'transparent' };
+    if (value === GRADIENT_PRESET_ID) {
+      return { type: 'gradient', from: { hex: '#3492C4', alpha: 100 }, to: { hex: '#ffffff', alpha: 100 }, direction: 'to bottom' };
+    }
+    if (typeof value === 'string' && value.startsWith(CUSTOM_BG_PREFIX)) {
+      const c = parseCustomBgValue(value) || { primary: '#e5004f', alpha: 100, gradient: false, secondary: '#ffffff', secondaryAlpha: 100, direction: 'to bottom' };
+      return c.gradient
+        ? { type: 'gradient', from: { hex: c.primary, alpha: c.alpha }, to: { hex: c.secondary, alpha: c.secondaryAlpha }, direction: c.direction }
+        : { type: 'solid', color: { hex: c.primary, alpha: c.alpha } };
+    }
+    return { type: 'solid', color: { hex: normHex(value, '#ffffff'), alpha: 100 } };
+  }
+
+  function gradientCoords(direction, w, h) {
+    switch (direction) {
+      case 'to top': return [0, h, 0, 0];
+      case 'to right': return [0, 0, w, 0];
+      case 'to left': return [w, 0, 0, 0];
+      case 'to bottom right': return [0, 0, w, h];
+      case 'to top left': return [w, h, 0, 0];
+      case 'to top right': return [0, h, w, 0];
+      case 'to bottom left': return [w, 0, 0, h];
+      default: return [0, 0, 0, h];
+    }
+  }
+
+  function paintBackground(ctx, w, h, bgValue) {
+    const bg = parseBackground(bgValue);
+    if (bg.type === 'transparent') return;
+    if (bg.type === 'solid') {
+      ctx.fillStyle = rgba(bg.color.hex, bg.color.alpha);
+      ctx.fillRect(0, 0, w, h);
+      return;
+    }
+    const [x0, y0, x1, y1] = gradientCoords(bg.direction, w, h);
+    const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+    grad.addColorStop(0, rgba(bg.from.hex, bg.from.alpha));
+    grad.addColorStop(1, rgba(bg.to.hex, bg.to.alpha));
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  /* ============================ 智能匹配引擎 ============================ */
+
+  // 情绪分类关键词（罗马音 / 英文 / 日文 / 中文）。BanG Dream 动作名多为日文罗马音。
+  const EMOTION_CATEGORIES = [
+    ['happy', ['smile', 'egao', 'warai', 'oowarai', 'hukumi', 'niya', 'niko', 'happy', 'joy', 'fun', 'laugh', 'bye', 'gattsu', 'jaan', 'sing', 'wink', 'excite', 'genki', 'cheer', 'pose', '笑', '喜', '开心', '高兴', '快乐', '元气', '挥手', '欢呼', '唱歌', '眨眼', '得意', '比心', '灿烂']],
+    ['sad', ['sad', 'cry', 'naki', 'kanashi', 'tear', '泣', '悲', '哭', '伤心', '难过', '流泪', '泪', '沮丧']],
+    ['angry', ['angry', 'ikari', 'okor', 'rage', 'mad', '怒', '生气', '愤怒', '不满', '鼓脸']],
+    ['surprised', ['surpris', 'bikkuri', 'odoro', 'shock', 'wow', '惊', '惊讶', '吃惊', '震惊', '吓']],
+    ['scared', ['scared', 'fear', 'kowai', 'afraid', 'horror', 'panic', '怕', '恐惧', '害怕', '恐怖', '慌张', '不安']],
+    ['embarrassed', ['shame', 'tereru', 'hazuka', 'blush', 'shy', 'embarras', '羞', '害羞', '脸红', '不好意思', '羞涩', '害羞']],
+    ['serious', ['serious', 'kime', 'majime', 'determin', 'cool', 'calm', '认真', '严肃', '坚定', '冷静', '专注', '决心']],
+    ['troubled', ['eeto', 'komar', 'troubl', 'worri', 'confus', '困扰', '为难', '困惑', '犹豫', '为难', '思索']],
+    ['neutral', ['idle', 'normal', 'default', 'sleep', 'nod', '普通', '默认', '待机', '睡觉', '点头', '平常', '闭眼']],
+  ];
+
+  // 这些独立 token 视为中性（BanG Dream 的 nf = normal face）
+  const NEUTRAL_TOKENS = ['nf', 'nnf'];
+
+  // 语境偏好链：找不到本情绪表情时，按此顺序就近匹配次合适的情绪（rank 越小越合适）
+  const CATEGORY_PREFERENCE = {
+    happy: ['happy', 'neutral', 'surprised', 'embarrassed', 'serious', 'troubled', 'angry', 'sad', 'scared'],
+    sad: ['sad', 'troubled', 'neutral', 'embarrassed', 'serious', 'angry', 'surprised', 'scared', 'happy'],
+    angry: ['angry', 'serious', 'surprised', 'sad', 'troubled', 'neutral', 'scared', 'embarrassed', 'happy'],
+    surprised: ['surprised', 'scared', 'angry', 'neutral', 'troubled', 'happy', 'sad', 'serious', 'embarrassed'],
+    scared: ['scared', 'surprised', 'sad', 'troubled', 'neutral', 'angry', 'serious', 'embarrassed', 'happy'],
+    embarrassed: ['embarrassed', 'happy', 'sad', 'neutral', 'serious', 'troubled', 'surprised', 'scared', 'angry'],
+    serious: ['serious', 'neutral', 'troubled', 'angry', 'surprised', 'sad', 'scared', 'embarrassed', 'happy'],
+    troubled: ['troubled', 'neutral', 'serious', 'sad', 'surprised', 'scared', 'angry', 'embarrassed', 'happy'],
+    neutral: ['neutral', 'happy', 'serious', 'troubled', 'sad', 'surprised', 'angry', 'embarrassed', 'scared'],
+  };
+
+  const lowerName = (n) => String(n || '').toLowerCase();
+
+  function nameTokens(name) {
+    return lowerName(name)
+      .split(/[^a-z0-9\u4e00-\u9fff]+/)
+      .filter(Boolean)
+      .map((t) => t.replace(/\d+$/, ''))
+      .filter(Boolean);
+  }
+
+  function categoryOf(name) {
+    const s = lowerName(name);
+    if (!s) return null;
+    if (nameTokens(name).some((t) => NEUTRAL_TOKENS.includes(t))) return 'neutral';
+    for (const [cat, kws] of EMOTION_CATEGORIES) {
+      for (const kw of kws) {
+        if (s.includes(kw)) return cat;
+      }
+    }
+    return null;
+  }
+
+  function stemNum(name) {
+    const s = lowerName(name);
+    const m = s.match(/^(.*?)(\d+)$/);
+    if (m) return { stem: m[1], num: parseInt(m[2], 10) };
+    return { stem: s, num: NaN };
+  }
+
+  // 名称匹配打分：完全同名 > 同词干(编号接近优先) > 同情绪分类 > 语境偏好分类
+  function nameScore(motion, exprName) {
+    if (!motion || !exprName) return 0;
+    if (lowerName(motion) === lowerName(exprName)) return 1000;
+    const M = stemNum(motion);
+    const E = stemNum(exprName);
+    const dist = Number.isFinite(M.num) && Number.isFinite(E.num) ? Math.abs(M.num - E.num) : 0;
+    if (M.stem && M.stem === E.stem) return 800 - Math.min(dist, 100);
+    const cm = categoryOf(motion);
+    const ce = categoryOf(exprName);
+    if (!cm || !ce) return 0;
+    const rank = (CATEGORY_PREFERENCE[cm] || []).indexOf(ce);
+    if (rank < 0) return 0;
+    if (rank === 0) {
+      if (cm === 'neutral') return 420 - Math.min(Number.isFinite(E.num) ? E.num : 0, 30);
+      return 500 - Math.min(Number.isFinite(E.num) ? E.num : 0, 50);
+    }
+    return Math.max(320 - rank * 40 - Math.min(Number.isFinite(E.num) ? E.num : 0, 30), 120);
+  }
+
+  // 依据 .exp.json / .exp3.json 参数对表情内容做情绪分类（用于名称无法匹配时的兜底）
+  function classifyExpressionParams(P) {
+    const g = (id) => {
+      const v = Number(P[id]);
+      return Number.isFinite(v) ? v : 0;
+    };
+    const has = (id) => Object.prototype.hasOwnProperty.call(P, id);
+    const tear = g('PARAM_TEAR');
+    const cheek = g('PARAM_CHEEK');
+    const eyeSmile = Math.max(g('PARAM_EYE_L_SMILE'), g('PARAM_EYE_R_SMILE'));
+    const eyeOpenL = has('PARAM_EYE_L_OPEN') ? g('PARAM_EYE_L_OPEN') : 1;
+    const eyeOpenR = has('PARAM_EYE_R_OPEN') ? g('PARAM_EYE_R_OPEN') : 1;
+    const eyeOpen = (eyeOpenL + eyeOpenR) / 2;
+    const mouthForm = g('PARAM_MOUTH_FORM');
+    const browAngle = (g('PARAM_BROW_L_ANGLE') + g('PARAM_BROW_R_ANGLE')) / 2;
+    const browY = (g('PARAM_BROW_L_Y') + g('PARAM_BROW_R_Y')) / 2;
+    if (tear >= 0.3) return 'sad';
+    if (eyeOpen >= 1.2 && mouthForm <= 0.2) return 'surprised';
+    if (cheek >= 0.5 && mouthForm <= 0) return 'embarrassed';
+    if (eyeSmile >= 0.3) return 'happy';
+    if (mouthForm >= 0.75) return 'happy';
+    if (cheek >= 0.5) return 'embarrassed';
+    if (browAngle <= -0.4 && mouthForm <= -0.3) return 'angry';
+    if (mouthForm <= -0.5) return 'sad';
+    if (browAngle <= -0.35 || browY <= -0.5) return 'serious';
+    return 'neutral';
+  }
+
+  async function fetchJsonSafe(url) {
+    try {
+      const r = await fetch(url, { credentials: 'omit' });
+      if (!r.ok) return null;
+      return await r.json();
+    } catch {
+      return null;
+    }
+  }
+
+  function expressionFileCandidates(exprFile, modelId) {
+    if (!exprFile) return [];
+    if (/^(https?:|blob:|data:)/i.test(exprFile)) return [exprFile];
+    const enc = encodeURIComponent(modelId || '');
+    return ['/api/chara/', '/api/charaon/', '/api/charam/'].map(
+      (base) => new URL(exprFile, location.origin + base + enc + '/').href
+    );
+  }
+
+  const exprCatCache = new Map();
+  const baseHit = new Map(); // modelId -> 命中的候选下标，避免每个表情都先撞一次 404
+
+  async function expressionCategory(expr, modelId) {
+    const file = expr.file || expr.File || '';
+    const key = `${modelId}::${expr.name}::${file}`;
+    if (exprCatCache.has(key)) return exprCatCache.get(key);
+    let cat = null;
+    const cands = expressionFileCandidates(file, modelId);
+    const hint = baseHit.get(modelId) || 0;
+    const order = hint > 0 ? [cands[hint], ...cands.filter((_, i) => i !== hint)] : cands;
+    for (const url of order) {
+      const j = await fetchJsonSafe(url);
+      if (!j) continue;
+      baseHit.set(modelId, cands.indexOf(url));
+      const params = {};
+      const list = Array.isArray(j.params) ? j.params : Array.isArray(j.Parameters) ? j.Parameters : [];
+      list.forEach((p) => {
+        const id = p.id || p.Id || p.name;
+        const val = p.val !== undefined ? p.val : p.Value !== undefined ? p.Value : p.value;
+        if (id !== undefined) params[id] = val;
+      });
+      cat = classifyExpressionParams(params);
+      break;
+    }
+    exprCatCache.set(key, cat);
+    return cat;
+  }
+
+  // 打分矩阵：为每个 (动作, 表情) 计算名称分与表情内容语境分，取较高者
+  async function buildScoreMatrix(motionKeys, expressions, modelId, onProgress) {
+    // 并发预取全部表情分类（首次运行同时下载 .exp.json，避免逐个串行等待）
+    const catOf = new Map();
+    await Promise.all(expressions.map(async (e) => catOf.set(e.name, await expressionCategory(e, modelId))));
+    const scoreOf = new Map();
+    for (let i = 0; i < motionKeys.length; i++) {
+      const mk = motionKeys[i];
+      const cm = categoryOf(mk) || 'neutral';
+      const pref = CATEGORY_PREFERENCE[cm] || CATEGORY_PREFERENCE.neutral;
+      const row = new Map();
+      for (const e of expressions) {
+        const ns = nameScore(mk, e.name);
+        let cs = 0;
+        const ecat = catOf.get(e.name);
+        if (ecat) {
+          const rank = pref.indexOf(ecat);
+          if (rank >= 0) cs = 240 - rank * 25 + ns / 1000;
+        }
+        const score = Math.max(ns, cs);
+        const via = ns >= 300 && ns >= cs ? '名称匹配' : cs > 0 ? '表情内容分析' : '';
+        row.set(e.name, { expr: e, score, via });
+      }
+      scoreOf.set(mk, row);
+      if (onProgress) onProgress(i + 1, motionKeys.length);
+    }
+    return scoreOf;
+  }
+
+  // 同一姿势左/中/右版本的分组键：去掉 _left/_right 后缀，保留词干+编号
+  // 如 nf_left01 / nf_right01 / nf01 → 同组 "nf01"
+  function motionGroupKey(name) {
+    const s = lowerName(name);
+    const m = s.match(/^(.*?)(\d+)?$/);
+    const stem = (m ? m[1] : s).replace(/_?(?:left|right)$/i, '').replace(/_+$/, '');
+    return stem + (m && m[2] ? m[2] : '');
+  }
+
+  // 全局约束分配：① 左/中/右同组动作尽量落在同一表情大类（编号可不同）；
+  // ② 每个表情最多使用 cap 次；③ 表情列表全覆盖（未用表情由冗余成员以最小语境损失改派）
+  function assignWithConstraints(motionKeys, expressions, scoreOf, exprCats, cap = 3) {
+    const groups = new Map();
+    for (const mk of motionKeys) {
+      const k = motionGroupKey(mk);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(mk);
+    }
+    const units = Array.from(groups.entries()).map(([key, members]) => {
+      const cat = categoryOf(members[0]) || 'neutral';
+      return { key, members, cat };
+    });
+
+    const usage = new Map(); // 表情名 -> 实际使用帧数
+    const assign = new Map(); // 动作名 -> {expr, score, via}
+    const sc = (mk, eName) => (scoreOf.get(mk).get(eName) || { score: 0 }).score;
+    // 表情数量不足时按比例放宽复用上限，确保容量足够让每个动作都分到表情
+    const effCap = Math.max(cap, Math.ceil(motionKeys.length / Math.max(1, expressions.length)));
+
+    // 组的表情大类顺序：本组大类最前，其余按语境偏好链
+    const catOrder = (u) => {
+      const base = CATEGORY_PREFERENCE[u.cat] || CATEGORY_PREFERENCE.neutral;
+      const seen = new Set();
+      const order = [];
+      for (const c of [u.cat, ...base]) if (!seen.has(c)) { seen.add(c); order.push(c); }
+      return order;
+    };
+
+    const freeUnit = (u) => {
+      for (const mk of u.members) {
+        const a = assign.get(mk);
+        if (!a) continue;
+        const n = usage.get(a.expr.name) - 1;
+        if (n > 0) usage.set(a.expr.name, n); else usage.delete(a.expr.name);
+        assign.delete(mk);
+      }
+    };
+
+    // 安置一个组：成员按大类顺序各取一个不同编号的表情，受容量限制；block 为禁选表情名
+    const placeUnit = (u, block) => {
+      const order = catOrder(u);
+      const rank = (cat) => { const i = order.indexOf(cat); return i < 0 ? 99 : i; };
+      const placed = [];
+      let count = 0;
+      for (const mk of u.members) {
+        const cands = expressions
+          .map((e) => ({ e, s: sc(mk, e.name), cat: exprCats.get(e.name) || 'neutral' }))
+          .filter((x) => x.s > 0 && !placed.includes(x.e.name) && !(block && block.has(x.e.name)) && (usage.get(x.e.name) || 0) < effCap)
+          .sort((a, b) => rank(a.cat) - rank(b.cat) || b.s - a.s);
+        if (!cands.length) continue;
+        const pick = cands[0];
+        assign.set(mk, { expr: pick.e, score: pick.s, via: (scoreOf.get(mk).get(pick.e.name) || {}).via || '' });
+        usage.set(pick.e.name, (usage.get(pick.e.name) || 0) + 1);
+        placed.push(pick.e.name);
+        count++;
+      }
+      return count;
+    };
+
+    // 1) 初始安置：按各组最佳分从高到低，确保强同名匹配先占坑，弱匹配不会提前挤满
+    const bestOf = (u) => {
+      let m = 0;
+      for (const mk of u.members) for (const e of expressions) m = Math.max(m, sc(mk, e.name));
+      return m;
+    };
+    [...units].sort((a, b) => bestOf(b) - bestOf(a)).forEach((u) => placeUnit(u));
+
+    // 2) 容量约束：腾挪占用超限表情的组（禁选仍超限的表情，防止振荡回位）
+    const avgAssigned = (u) => {
+      let s = 0;
+      let n = 0;
+      for (const mk of u.members) {
+        const a = assign.get(mk);
+        if (a) { s += a.score; n++; }
+      }
+      return n ? s / n : 0;
+    };
+    const stuck = new Set();
+    for (let guard = 0; guard < 500; guard++) {
+      const overExpr = new Set();
+      for (const [name, n] of usage) if (n > effCap) overExpr.add(name);
+      if (!overExpr.size) break;
+      const over = units.filter((u) => !stuck.has(u.key) && u.members.some((mk) => { const a = assign.get(mk); return a && overExpr.has(a.expr.name); }));
+      if (!over.length) break;
+      over.sort((a, b) => avgAssigned(a) - avgAssigned(b));
+      let moved = false;
+      for (const u of over) {
+        freeUnit(u);
+        if (placeUnit(u, overExpr) > 0) { moved = true; break; }
+        placeUnit(u); // 无处可去：原样放回并标记，不再反复腾挪
+        stuck.add(u.key);
+      }
+      if (!moved) break;
+    }
+
+    // 3) 覆盖约束：未使用的表情（最难匹配优先）由单个成员改派，优先动独员组以少破坏大类一致性
+    for (let pass = 0; pass < 3; pass++) {
+      const unused = expressions.filter((e) => !usage.has(e.name));
+      if (!unused.length) break;
+      unused.sort((a, b) => {
+        const max = (x) => Math.max(0, ...motionKeys.map((mk) => sc(mk, x.name)));
+        return max(a) - max(b);
+      });
+      let changed = false;
+      for (const e of unused) {
+        if (usage.has(e.name)) continue;
+        const cands = [];
+        for (const u of units) {
+          for (const mk of u.members) {
+            const cur = assign.get(mk);
+            if (!cur) continue;
+            if (usage.get(cur.expr.name) - 1 < 1) continue; // 腾出后原表情仍需有人用
+            // 同组唯一：组内其他成员已使用 e 时不能再把本成员改派到 e，保证角度间表情相似但不重复
+            if (u.members.some((o) => o !== mk && assign.get(o) && assign.get(o).expr.name === e.name)) continue;
+            const s = sc(mk, e.name);
+            if (s <= 0) continue;
+            cands.push({ u, mk, cur, s, loss: cur.score - s, single: u.members.length === 1, protect: cur.score >= 700 });
+          }
+        }
+        if (!cands.length) continue;
+        // 强同名匹配（≥700）最后才被动；其次独员组、损失小者
+        cands.sort((a, b) => Number(a.protect) - Number(b.protect) || Number(b.single) - Number(a.single) || a.loss - b.loss);
+        const pick = cands[0];
+        const n = usage.get(pick.cur.expr.name) - 1;
+        if (n > 0) usage.set(pick.cur.expr.name, n); else usage.delete(pick.cur.expr.name);
+        assign.set(pick.mk, { expr: e, score: pick.s, via: '覆盖分配' });
+        usage.set(e.name, (usage.get(e.name) || 0) + 1);
+        changed = true;
+      }
+      if (!changed) break;
+    }
+
+    // 4) 兜底：仍未分配的动作强制取最高分（同分取使用最少）的表情，绝不出现“无表情可用”
+    for (const mk of motionKeys) {
+      if (assign.has(mk)) continue;
+      const row = scoreOf.get(mk);
+      let best = null;
+      for (const e of expressions) {
+        const item = (row && row.get(e.name)) || { score: 0, via: '' };
+        const used = usage.get(e.name) || 0;
+        if (!best || item.score > best.score || (item.score === best.score && used < best.used)) {
+          best = { expr: e, score: item.score, via: item.via, used };
+        }
+      }
+      if (best) {
+        assign.set(mk, { expr: best.expr, score: best.score, via: best.via || '兜底分配' });
+        usage.set(best.expr.name, (usage.get(best.expr.name) || 0) + 1);
+      }
+    }
+
+    return assign;
+  }
+
+  /* == engine end == */
+
+  /* ===================== React Fiber 状态读取 ===================== */
+
+  function fiberOf(el) {
+    if (!el) return null;
+    const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    return key ? el[key] : null;
+  }
+
+  function findViewerCanvas() {
+    return (
+      document.querySelector('canvas.cursor-grab') ||
+      Array.from(document.querySelectorAll('canvas')).find((c) => c.width === 400 && c.height === 400) ||
+      null
+    );
+  }
+
+  // 从 canvas 出发找到查看器命令式句柄（internalPlayMotion / waitUntilStable / ...）
+  function findViewerHandle(fiber) {
+    let f = fiber;
+    let depth = 0;
+    while (f && depth++ < 80) {
+      const inst = f.ref && f.ref.current;
+      if (inst && typeof inst.internalPlayMotion === 'function' && typeof inst.waitUntilStable === 'function') {
+        return { handle: inst, refObj: f.ref };
+      }
+      f = f.return;
+    }
+    return null;
+  }
+
+  function fiberRoot(fiber) {
+    let f = fiber;
+    while (f && f.return) f = f.return;
+    return f;
+  }
+
+  // 深度优先搜索持有 modelData + canvasRef 的组件（导出面板组件），读取其 props 与内部状态
+  function findExportComponent(root, refObj) {
+    const stack = [root.child];
+    let guard = 0;
+    while (stack.length && guard++ < 20000) {
+      const f = stack.pop();
+      if (!f) continue;
+      const p = f.memoizedProps;
+      if (p && p.modelData && p.canvasRef && (!refObj || p.canvasRef === refObj)) {
+        return f;
+      }
+      if (f.child) stack.push(f.child);
+      if (f.sibling) stack.push(f.sibling);
+    }
+    return null;
+  }
+
+  function readPageState() {
+    const canvas = findViewerCanvas();
+    if (!canvas) return null;
+    const fiber = fiberOf(canvas);
+    if (!fiber) return null;
+    const found = findViewerHandle(fiber);
+    if (!found) return null;
+    const { handle, refObj } = found;
+    const comp = findExportComponent(fiberRoot(fiber), refObj);
+    if (!comp) return null;
+    const props = comp.memoizedProps || {};
+
+    // 读取导出组件内部状态：第 1 个 useState = 输出尺寸，第 2 个 = 自定义文件名
+    let imageSize = '400';
+    let customName = '';
+    let hook = comp.memoizedState;
+    if (hook && typeof hook.memoizedState === 'string' && /^\d{2,4}$/.test(hook.memoizedState)) {
+      imageSize = hook.memoizedState;
+    }
+    if (hook && hook.next && typeof hook.next.memoizedState === 'string') {
+      customName = hook.next.memoizedState;
+    }
+
+    const modelData = props.modelData || {};
+    return {
+      handle,
+      modelData,
+      motions: modelData.motions || null,
+      expressions: Array.isArray(modelData.expressions) ? modelData.expressions : [],
+      selectedModel: props.selectedModel || '',
+      backgroundColor: props.backgroundColor || 'transparent',
+      onReload: typeof props.onReload === 'function' ? props.onReload : null,
+      imageSize,
+      customName,
+    };
+  }
+
+  /* ============================ 截图导出 ============================ */
+
+  // 测量人物整体轮廓外接框 + 头部度量（扫描 120px，返回源画布像素坐标）。
+  // headW/headCx 取顶部 30% 高度区间内的最大行宽及其中心，近似发+脸的轮廓：
+  // 不受手臂张开、身体前倾、动作根参数缩放影响，是逐帧构图归一化的稳定基准。
+  function measureHeadRect(view) {
+    const sw = 120;
+    const c = document.createElement('canvas');
+    c.width = sw;
+    c.height = sw;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    if (!g) return null;
+    g.clearRect(0, 0, sw, sw);
+    g.drawImage(view, 0, 0, view.width, view.height, 0, 0, sw, sw);
+    let d;
+    try {
+      d = g.getImageData(0, 0, sw, sw).data;
+    } catch {
+      return null;
+    }
+    let minX = sw;
+    let maxX = -1;
+    let minY = sw;
+    let maxY = -1;
+    const rowL = new Int16Array(sw).fill(sw);
+    const rowR = new Int16Array(sw).fill(-1);
+    for (let y = 0; y < sw; y++) {
+      for (let x = 0; x < sw; x++) {
+        if (d[(y * sw + x) * 4 + 3] > 16) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          if (x < rowL[y]) rowL[y] = x;
+          if (x > rowR[y]) rowR[y] = x;
+        }
+      }
+    }
+    if (maxX < 0) return null;
+    const kx = view.width / sw;
+    const ky = view.height / sw;
+    const band = Math.max(1, Math.round((maxY - minY + 1) * 0.3));
+    let headW = 0;
+    let headCx = (minX + maxX) / 2;
+    for (let y = minY; y <= Math.min(maxY, minY + band - 1); y++) {
+      if (rowR[y] < 0) continue;
+      const wRow = rowR[y] - rowL[y] + 1;
+      if (wRow > headW) {
+        headW = wRow;
+        headCx = (rowL[y] + rowR[y]) / 2;
+      }
+    }
+    return {
+      top: minY * ky,
+      bottom: maxY * ky,
+      left: minX * kx,
+      right: maxX * kx,
+      w: (maxX - minX + 1) * kx,
+      h: (maxY - minY + 1) * ky,
+      cx: ((minX + maxX) / 2) * kx,
+      headW: Math.max(1, headW) * kx,
+      headCx: headCx * kx,
+    };
+  }
+
+  // 由头部度量计算缩放：发脸宽度归一化到画面短边的 43%，发顶距顶部 0.5%，头部水平居中。
+  // 所有截图路径共用这一条尺寸规则，保证整批人物大小完全一致。
+  const TOP_MARGIN = 0.005;
+  const HEAD_TARGET = 0.43;
+  function headZoomFromHead(sil, sizeW, sizeH) {
+    if (!sil || !sil.headW) return null;
+    const w = Number(sizeW) || 200;
+    const h = Number(sizeH) || w;
+    const base = Math.min(w, h);
+    const s = clamp((base * HEAD_TARGET) / sil.headW, 0.02, 32);
+    return { s, cx: sil.headCx, top: sil.top };
+  }
+
+  // 前置尺寸校验：逐帧测当前画面构图；度量失败或缩放明显离群（<0.5× 或 >2× 基准）
+  // 时自动回退基准值，杜绝单帧大小异常进入导出结果。
+  function frameZoomFor(state, outW, outH, baseline) {
+    if (!ui.optZoom.checked) return null;
+    const app = state.handle.getApp && state.handle.getApp();
+    const view = app && (app.view || app.canvas);
+    const z = view ? headZoomFromHead(measureHeadRect(view), outW, outH) : null;
+    if (!z) return baseline || null;
+    if (baseline && (z.s < baseline.s * 0.5 || z.s > baseline.s * 2)) return baseline;
+    return z;
+  }
+
+  // 高质量带裁切缩放：把 src 的矩形绘制到 ctx 目标矩形；缩小时分步降采样避免锯齿/模糊
+  function blitHigh(ctx, src, sx, sy, sw, sh, dx, dy, dw, dh) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (dw < sw * 0.98 || dh < sh * 0.98) {
+      let cur = src;
+      let cx = sx;
+      let cy = sy;
+      let cw = sw;
+      let ch = sh;
+      while (cw * 0.5 >= dw && ch * 0.5 >= dh && cw > 8 && ch > 8) {
+        const nw = Math.max(Math.round(dw), Math.floor(cw / 2));
+        const nh = Math.max(Math.round(dh), Math.floor(ch / 2));
+        const c = document.createElement('canvas');
+        c.width = nw;
+        c.height = nh;
+        const g = c.getContext('2d');
+        if (!g) break;
+        g.imageSmoothingEnabled = true;
+        g.imageSmoothingQuality = 'high';
+        g.drawImage(cur, cx, cy, cw, ch, 0, 0, nw, nh);
+        cur = c;
+        cx = 0;
+        cy = 0;
+        cw = nw;
+        ch = nh;
+      }
+      ctx.drawImage(cur, cx, cy, cw, ch, dx, dy, dw, dh);
+    } else {
+      ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+  }
+
+  // 强制按当前状态重绘一帧：后台标签页 rAF 暂停时，确保画布拿到最新画面
+  function forceRender(app) {
+    if (!app) return;
+    try {
+      if (app.renderer && app.stage && app.renderer.render) {
+        app.renderer.render(app.stage);
+        return;
+      }
+    } catch {
+      /* 忽略，尝试应用级渲染 */
+    }
+    try {
+      if (app.render) app.render();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  // 自定义画面微调：在自动构图基础上叠加像素偏移与百分比缩放
+  function getTransform() {
+    const num = (el, def) => {
+      const v = parseFloat(el && el.value);
+      return Number.isFinite(v) ? v : def;
+    };
+    return {
+      dx: clamp(num(ui.optTfX, 0), -4096, 4096),
+      dy: clamp(num(ui.optTfY, 0), -4096, 4096),
+      sc: clamp(num(ui.optTfS, 100) / 100, 0.1, 4),
+    };
+  }
+
+  async function captureFrame(state, W, H, zoom) {
+    const app = state.handle.getApp ? state.handle.getApp() : null;
+    if (!app || !app.renderer) return null;
+    const view = app.view || app.canvas;
+    if (!view) return null;
+
+    // 截图期间暂停保活泵，避免它持续渲染与截图争抢 GPU/主线程
+    const ka = keepAlive;
+    const resume = !!(ka && !ka.paused);
+    if (resume) ka.paused = true;
+    try {
+      forceRender(app);
+
+      const out = document.createElement('canvas');
+      out.width = W;
+      out.height = H;
+      const ctx = out.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.clearRect(0, 0, W, H);
+      paintBackground(ctx, W, H, state.backgroundColor);
+
+      const vw = view.width || app.renderer.width || 400;
+      const vh = view.height || app.renderer.height || 400;
+      if (vw <= 0 || vh <= 0) return null;
+
+      const tf = getTransform();
+      const z = zoom || (ui.optZoom && ui.optZoom.checked ? headZoomFromHead(measureHeadRect(view), W, H) : null);
+      if (z) {
+        const s = z.s * tf.sc;
+        const dx = W / 2 - s * z.cx + tf.dx;
+        const dy = H * TOP_MARGIN - s * z.top + tf.dy;
+        // 可见源区域（夹紧到画布内，保证放大/缩小都定位正确）
+        const srcX = -dx / s;
+        const srcY = -dy / s;
+        const srcW = W / s;
+        const srcH = H / s;
+        const x0 = Math.max(0, srcX);
+        const y0 = Math.max(0, srcY);
+        const x1 = Math.min(vw, srcX + srcW);
+        const y1 = Math.min(vh, srcY + srcH);
+        if (x1 > x0 && y1 > y0) {
+          const tx = ((x0 - srcX) / srcW) * W;
+          const ty = ((y0 - srcY) / srcH) * H;
+          const tw = ((x1 - x0) / srcW) * W;
+          const th = ((y1 - y0) / srcH) * H;
+          blitHigh(ctx, view, x0, y0, x1 - x0, y1 - y0, tx, ty, tw, th);
+        }
+      } else {
+        // 未开启缩放：整幅等比适配，居中，不变形
+        const fit = Math.min(W / vw, H / vh) * tf.sc;
+        const dw = vw * fit;
+        const dh = vh * fit;
+        blitHigh(ctx, view, 0, 0, vw, vh, (W - dw) / 2 + tf.dx, (H - dh) / 2 + tf.dy, dw, dh);
+      }
+
+      return await new Promise((resolve) => {
+        out.toBlob((b) => resolve(b), 'image/png');
+      });
+    } finally {
+      if (resume && keepAlive === ka) ka.paused = false;
+    }
+  }
+
+  /* ============================ 批量执行 ============================ */
+
+  const run = { active: false, ac: null, paused: false };
+
+  // 暂停闸门：任务边界处挂起循环，保留 zip/进度/上下文；终止信号可随时打断
+  async function pauseGate(signal) {
+    if (!run.paused) return;
+    ui.progText.textContent = '已暂停 · 进度已保留，点「继续」从断点恢复';
+    while (run.paused && !signal.aborted) await workerSleep(200);
+    if (signal.aborted) throw new Error('Cancelled');
+  }
+
+  // 读取自定义输出尺寸（宽×高），默认 250×250
+  function getOutputSize() {
+    const w = clamp(Number.parseInt(ui.optOutW && ui.optOutW.value, 10) || 250, 16, 4096);
+    const h = clamp(Number.parseInt(ui.optOutH && ui.optOutH.value, 10) || 250, 16, 4096);
+    return { w, h };
+  }
+  let matching = false;
+  let smartCache = { sig: '', matches: [] };
+
+  const siteBatchRunning = () =>
+    Array.from(document.querySelectorAll('button')).some((b) => (b.textContent || '').includes('停止生成差分'));
+
+  async function applyExpression(state, exprName) {
+    let models = [];
+    try {
+      models = state.handle.getModels ? state.handle.getModels() : [];
+    } catch {
+      models = [];
+    }
+    const pending = [];
+    for (const m of models) {
+      if (!m || typeof m.expression !== 'function') continue;
+      try {
+        const em = m.internalModel && m.internalModel.motionManager && m.internalModel.motionManager.expressionManager;
+        if (!exprName && em && typeof em.resetExpression === 'function') {
+          // 原生 resetExpression 只切换队列，不更新 currentExpression；同步它，
+          // 否则“默认表情 → 同一个表情”会被误判为无需切换。
+          em.currentExpression = em.defaultExpression;
+          em.resetExpression();
+          continue;
+        }
+        // 首次使用表情时需要异步加载文件；必须等它进入队列后再推进动画时间。
+        const result = m.expression(exprName || null);
+        if (result && typeof result.then === 'function') pending.push(result.catch(() => {}));
+      } catch {
+        /* 忽略单个模型的表情错误 */
+      }
+    }
+    await Promise.all(pending);
+    // 同一表情在上一张截图后已被定格时，重新启动它的保持队列，供本次动作/截图使用。
+    for (const m of models) {
+      const em = m && m.internalModel && m.internalModel.motionManager && m.internalModel.motionManager.expressionManager;
+      if (exprName && em && em.currentExpression && em.isFinished && em.isFinished() && typeof em.restoreExpression === 'function') {
+        em.restoreExpression();
+      }
+    }
+  }
+
+  // 表情是无限保持的动画，不会像动作一样自然结束。淡入完成后停止队列，
+  // 避免加速时钟恢复时时间倒退，把已睁开的眼睛重新画成半闭的过渡帧。
+  function freezeExpressionTransition(state) {
+    let models = [];
+    try {
+      models = state.handle.getModels ? state.handle.getModels() : [];
+    } catch {
+      models = [];
+    }
+    for (const m of models) {
+      const em = m && m.internalModel && m.internalModel.motionManager && m.internalModel.motionManager.expressionManager;
+      try {
+        if (em && typeof em.stopAllExpressions === 'function') em.stopAllExpressions();
+      } catch {
+        /* 忽略单个模型的表情错误 */
+      }
+    }
+  }
+
+  // 实时稳定检测：动作结束后等眨眼等残余动画完全停下
+  const sampleCanvas = document.createElement('canvas');
+  sampleCanvas.width = 64;
+  sampleCanvas.height = 64;
+  const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+
+  function sampleFrame(view) {
+    sampleCtx.clearRect(0, 0, 64, 64);
+    sampleCtx.drawImage(view, 0, 0, view.width, view.height, 0, 0, 64, 64);
+    return sampleCtx.getImageData(0, 0, 64, 64).data;
+  }
+
+  function diffRatio(a, b) {
+    let n = 0;
+    let t = 0;
+    for (let i = 0; i < a.length; i += 16, t++) {
+      if (Math.abs(a[i] - b[i]) > 14 || Math.abs(a[i + 1] - b[i + 1]) > 14 ||
+          Math.abs(a[i + 2] - b[i + 2]) > 14 || Math.abs(a[i + 3] - b[i + 3]) > 14) n++;
+    }
+    return t ? n / t : 0;
+  }
+
+  async function waitRealStable(state, signal, maxMs) {
+    const app = state.handle.getApp && state.handle.getApp();
+    const view = app && (app.view || app.canvas);
+    if (!view) return;
+    let prev = null;
+    let stable = 0;
+    const deadline = Date.now() + maxMs;
+    while (Date.now() < deadline && !signal.aborted) {
+      await workerSleep(60);
+      forceRender(app);
+      const cur = sampleFrame(view);
+      if (prev && diffRatio(prev, cur) < 0.008) {
+        if (++stable >= 3) return;
+      } else {
+        stable = 0;
+      }
+      prev = cur;
+    }
+  }
+
+  // 快速模式的额外等待间隔（秒 → 毫秒）：0.001–10 秒，默认 0.1 秒
+  function fastDelayMs() {
+    return clamp(Math.round((Number(ui.optDelay.value) || 0.1) * 1000), 1, 10000);
+  }
+
+  // 读取动作时长：解析站点资源里的 .mtn / .motion3.json（按模型缓存）
+  const motionDurCache = new Map();
+  async function motionDurationMs(state, motionName) {
+    const key = `${state.selectedModel}::${motionName}`;
+    if (motionDurCache.has(key)) return motionDurCache.get(key);
+    let ms = 0;
+    try {
+      const list = state.modelData && state.modelData.motions && state.modelData.motions[motionName];
+      const file = list && list[0] && (list[0].file || list[0].File);
+      if (file) {
+        let base = null;
+        try {
+          const models = state.handle.getModels ? state.handle.getModels() : [];
+          const im = models[0] && models[0].internalModel;
+          if (im && im.settings && im.settings.url) base = new URL(im.settings.url, location.href).href;
+        } catch {
+          /* 忽略 */
+        }
+        const url = base ? new URL(file, base).href : file;
+        const r = await fetch(url, { credentials: 'omit' });
+        if (r.ok) {
+          const text = await r.text();
+          if (text.trim().startsWith('{')) {
+            const j = JSON.parse(text);
+            ms = (Number(j.Meta && j.Meta.Duration) || 0) * 1000;
+          } else {
+            const body = text.replace(/\r/g, '');
+            let fps = 30;
+            const fm = body.match(/\$fps\s*=\s*(\d+)/);
+            if (fm) fps = Number(fm[1]) || 30;
+            let maxN = 0;
+            for (const line of body.split('\n')) {
+              const m = line.match(/^[A-Z][A-Za-z0-9_]*=(.*)$/);
+              if (!m || m[1].includes('=')) continue;
+              const n = m[1].split(',').length;
+              if (n > maxN) maxN = n;
+            }
+            ms = (maxN / fps) * 1000;
+          }
+        }
+      }
+    } catch {
+      /* 解析失败时退回固定时长 */
+    }
+    motionDurCache.set(key, ms);
+    return ms;
+  }
+
+  // 创建“加速时钟”：v2 用全局用户时间推进，v4 直接用传入时间点；每步推进指定动画时长
+  function createAdvancer(state) {
+    let models = [];
+    try {
+      models = state.handle.getModels ? state.handle.getModels() : [];
+    } catch {
+      models = [];
+    }
+    const U = window.UtSystem;
+    let isV2 = false;
+    for (const m of models) {
+      const mm = m && m.internalModel && m.internalModel.motionManager;
+      if (mm && mm.queueManager && U && typeof U.setUserTimeMSec === 'function') {
+        isV2 = true;
+        break;
+      }
+    }
+    const rawCs = isV2 ? U._$CS : 0;
+    const start = Date.now();
+    let elapsed = 0;
+    return {
+      step(ms) {
+        elapsed += ms;
+        if (isV2) U.setUserTimeMSec(start + elapsed);
+        for (const m of models) {
+          if (!m) continue;
+          const im = m.internalModel;
+          try {
+            if (im && typeof im.update === 'function') im.update(ms, start + elapsed);
+            else if (typeof m.update === 'function') m.update(m.__viewerType === 'spine' ? ms / 1000 : ms);
+            m.deltaTime = 0; // 防止渲染时重复叠加
+          } catch {
+            /* 忽略 */
+          }
+        }
+      },
+      restore() {
+        try {
+          if (isV2) U.setUserTimeMSec(rawCs);
+        } catch {
+          /* 忽略 */
+        }
+      },
+    };
+  }
+
+  async function stabilize(state, signal, motionName, exprName) {
+    const app = state.handle.getApp && state.handle.getApp();
+    // 预览/单帧下载没有保活泵：快速模式会回拨时钟，页面自己的渲染循环会把表情重置为默认值，
+    // 因此这些场景统一走实时等待。
+    if (ui.optFast.checked && keepAlive) {
+      const delay = fastDelayMs();
+      const view = app && (app.view || app.canvas);
+      // 冻结表情后必须保持暂停直到截图：模型一旦继续更新，表情参数会被默认值覆盖，
+      // 表现就是“动作结束后表情跳回默认表情”。
+      const ka = keepAlive;
+      const freezeForCapture = !!(exprName && ka);
+      if (!motionName || !view) {
+        // 表情文件的默认淡入/淡出为 500ms。m.update() 只累计时间，不能直接等 0.1 秒就截图；
+        // 与动作一样推进内部时钟，确保惊讶等表情已经完整应用，而不是停在半睁眼的过渡帧。
+        const resume = !!(ka && !ka.paused);
+        if (resume) ka.paused = true;
+        try {
+          const adv = createAdvancer(state);
+          try {
+            for (let elapsed = 0; elapsed < 1000 && !signal.aborted; elapsed += 100) adv.step(100);
+            freezeExpressionTransition(state);
+          } finally {
+            adv.restore();
+          }
+          if (delay > 0) await workerSleep(delay);
+          forceRender(app);
+        } finally {
+          if (resume && !freezeForCapture && keepAlive === ka) ka.paused = false;
+        }
+        return;
+      }
+      // 动作帧：加速推进动画时间，到动作的稳定保持段就停（既保证动完，又比实时快）
+      const resume = !!(ka && !ka.paused);
+      let resumed = false;
+      if (resume) ka.paused = true;
+      try {
+        // 从头重启动作并等文件加载完成，避免截到上一动作的姿势
+        let waited = false;
+        let models = [];
+        try {
+          models = state.handle.getModels ? state.handle.getModels() : [];
+        } catch {
+          models = [];
+        }
+        for (const m of models) {
+          if (!m || m.__viewerType === 'spine') continue;
+          try {
+            m.internalModel.motionManager.stopAllMotions();
+          } catch {
+            /* 忽略 */
+          }
+          if (typeof m.motion !== 'function') continue;
+          let ok = false;
+          try {
+            ok = await m.motion(motionName, 0, 3);
+          } catch {
+            ok = false;
+          }
+          if (!ok) {
+            await workerSleep(120);
+            try {
+              ok = await m.motion(motionName, 0, 3);
+            } catch {
+              ok = false;
+            }
+          }
+          if (ok) waited = true;
+        }
+        if (!waited) await workerSleep(200);
+
+        const adv = createAdvancer(state);
+        const dur = await motionDurationMs(state, motionName);
+        const maxMs = (dur > 0 ? dur : 4000) + 2000;
+        let elapsed = 0;
+        let sawActive = false;
+        try {
+          while (elapsed < maxMs && !signal.aborted) {
+            adv.step(250);
+            elapsed += 250;
+            let finished = false;
+            let any = false;
+            let models2 = [];
+            try {
+              models2 = state.handle.getModels ? state.handle.getModels() : [];
+            } catch {
+              models2 = [];
+            }
+            for (const m of models2) {
+              const mm = m && m.internalModel && m.internalModel.motionManager;
+              if (!mm) continue;
+              any = true;
+              if (mm.isFinished && mm.isFinished()) finished = true;
+            }
+            if (any && !finished) sawActive = true;
+            // 动作结束后仍至少推进 1000ms，让 500ms 的表情淡入/淡出完整结束
+            if (any && sawActive && finished && elapsed >= 1000) break;
+            // 没有状态接口（Spine 等）：同样完成表情过渡后再截图
+            if (!any && elapsed >= 1000) break;
+          }
+          // 动作结束后站点可能把表情复位成默认值。这里重新激活表情并走完淡入，
+          // 保证截到的是“动作结束 + 目标表情”，而不是默认表情。
+          if (exprName) {
+            await applyExpression(state, exprName);
+            // 覆盖表达式文件可能设置的 1s 淡入
+            for (let t = 0; t < 1200 && !signal.aborted; t += 100) adv.step(100);
+          }
+          freezeExpressionTransition(state);
+        } finally {
+          adv.restore();
+        }
+        if (freezeForCapture) {
+          // 保持暂停，渲染当前帧后直接交给调用方截图，期间不再更新模型；
+          // 但用户设置的等待秒数必须在此生效（此前该分支直接 return，delay 被跳过）
+          if (delay > 0) await workerSleep(delay);
+          forceRender(app);
+          return;
+        }
+        // 恢复实时推进，等眨眼/余动彻底停下再截图，避免眼睛半睁等中间帧
+        if (resume && keepAlive === ka) {
+          ka.paused = false;
+          resumed = true;
+        }
+        await waitRealStable(state, signal, 1200);
+        if (delay > 0) await workerSleep(delay);
+        forceRender(app);
+      } finally {
+        if (resume && !resumed && !freezeForCapture && keepAlive === ka) ka.paused = false;
+      }
+      return;
+    }
+    if (state.handle.waitUntilStable) {
+      await Promise.race([state.handle.waitUntilStable(signal), workerSleep(15000)]);
+      forceRender(state.handle.getApp && state.handle.getApp());
+    } else {
+      await sleep(1000);
+    }
+    // 非快速模式同样补一次表情，避免动作结束时被站点复位
+    if (exprName) {
+      await applyExpression(state, exprName);
+      await workerSleep(1200);
+      forceRender(state.handle.getApp && state.handle.getApp());
+    }
+  }
+
+  // 文件夹内文件名：不含服装前缀（服装名即文件夹名）
+  function shortFileName(task) {
+    const m = task.motion ? sanitize(task.motion) : '';
+    const e = task.expr ? sanitize(task.expr) : '';
+    if (!m) return e ? `标准待机_${e}.png` : '标准待机.png';
+    return `${m}${e ? '_' + e : ''}.png`;
+  }
+
+  function taskLabel(task) {
+    if (!task.motion) return task.expr ? `标准待机 × ${task.expr}` : '标准待机';
+    return task.expr ? `${task.motion} × ${task.expr}` : task.motion;
+  }
+
+  function stateSignature(state) {
+    const motionKeys = state.motions ? Object.keys(state.motions) : [];
+    return [state.selectedModel, motionKeys.join(','), state.expressions.map((e) => e.name).join(',')].join('|');
+  }
+
+  async function computeSmartMatches(state, onProgress) {
+    const sig = stateSignature(state);
+    if (smartCache.sig === sig) return smartCache.matches;
+    const motionKeys = state.motions ? Object.keys(state.motions) : [];
+    const scoreOf = await buildScoreMatrix(motionKeys, state.expressions, state.selectedModel, onProgress);
+    const exprCats = new Map();
+    await Promise.all(
+      state.expressions.map(async (e) => {
+        exprCats.set(e.name, categoryOf(e.name) || (await expressionCategory(e, state.selectedModel)) || 'neutral');
+      })
+    );
+    const assign = assignWithConstraints(motionKeys, state.expressions, scoreOf, exprCats);
+    const matches = motionKeys.map((mk) => {
+      const a = assign.get(mk);
+      if (!a) return { motion: mk, expr: null, via: '', score: 0 };
+      return { motion: mk, expr: a.expr.name, via: a.via, score: Math.round(a.score) };
+    });
+    smartCache = { sig, matches };
+    return matches;
+  }
+
+  function setSiteBatchButtonDisabled(disabled) {
+    Array.from(document.querySelectorAll('button')).forEach((b) => {
+      if ((b.textContent || '').includes('自动生成差分')) {
+        if (disabled) {
+          b.setAttribute('disabled', '');
+          b.style.opacity = '0.5';
+        } else {
+          b.removeAttribute('disabled');
+          b.style.opacity = '';
+        }
+      }
+    });
+  }
+
+  /* ========================= 后台运行保活 ========================= */
+  /* 后台标签页中 rAF 暂停、定时器被节流：这里用 Worker 定时器手动驱动 PIXI
+     ticker（Worker 消息不受主线程定时器节流影响），并叠加近静音音频避免
+     Chrome 的激进节流；同时暂停站点自己的 ticker 防止双重推进时间。 */
+
+  let keepAlive = null;
+
+  function startKeepAlive(app, models) {
+    stopKeepAlive();
+    if (!app || !app.ticker) return;
+    const parts = { app };
+    let last = 0;
+    let modelScan = 0;
+    let driven = [];
+    const restoreModel = (d) => {
+      try {
+        if (d.hadAuto) d.holder.autoUpdate = d.prevAuto;
+      } catch {
+        /* 忽略 */
+      }
+    };
+    // Live2D / Spine 模型默认挂在 PIXI 的共享 Ticker 上自动更新，而后台标签页的
+    // rAF 会暂停。这里改为手动驱动模型更新，不受共享 Ticker 与定时器节流影响。
+    // Live2D 的自动更新开关在 model.automator 上，Spine 在模型自身。
+    const syncModels = (now) => {
+      if (now - modelScan < 500) return;
+      modelScan = now;
+      let list = [];
+      try {
+        list = (typeof models === 'function' ? models() : models) || [];
+      } catch {
+        list = [];
+      }
+      const seen = new Set(list);
+      driven = driven.filter((d) => {
+        if (seen.has(d.m)) return true;
+        restoreModel(d);
+        return false;
+      });
+      const have = new Set(driven.map((d) => d.m));
+      for (const m of list) {
+        if (!m || have.has(m) || typeof m.update !== 'function') continue;
+        try {
+          const holder = m.automator && typeof m.automator === 'object' ? m.automator : m;
+          const hadAuto = 'autoUpdate' in holder;
+          const prevAuto = holder.autoUpdate;
+          if (hadAuto) holder.autoUpdate = false;
+          driven.push({ m, holder, spine: m.__viewerType === 'spine', hadAuto, prevAuto });
+        } catch {
+          /* 忽略 */
+        }
+      }
+      parts.driven = driven;
+    };
+    let lastRender = 0;
+    const tick = () => {
+      const now = performance.now();
+      // 截图期间暂停驱动，避免与截图渲染争抢；同时重置基准时间，防止恢复时动作跳跃
+      if (keepAlive && keepAlive.paused) {
+        last = now;
+        return;
+      }
+      if (now - last < 16) return;
+      const dt = now - last;
+      last = now;
+      syncModels(now);
+      for (const d of driven) {
+        try {
+          const step = clamp(dt, 0, 5000);
+          d.m.update(d.spine ? step / 1000 : step);
+        } catch {
+          /* 忽略 */
+        }
+      }
+      // 模型时间每 tick 都按真实时间累积，但重绘限频：截图时会强制渲染最新帧，
+      // 避免后台/软件渲染环境下连续重绘积压拖慢截图。
+      if (now - lastRender < 100) return;
+      lastRender = now;
+      try {
+        if (app.ticker && app.ticker.update) app.ticker.update(now);
+        else if (app.render) app.render();
+      } catch {
+        /* 忽略 */
+      }
+    };
+    syncModels(performance.now());
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        const actx = new AC();
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        gain.gain.value = 0.0001;
+        osc.frequency.value = 30;
+        osc.connect(gain);
+        gain.connect(actx.destination);
+        osc.start();
+        if (actx.state === 'suspended') actx.resume().catch(() => {});
+        const onVis = () => {
+          try {
+            if (actx.state === 'suspended') actx.resume();
+          } catch {
+            /* 忽略 */
+          }
+        };
+        document.addEventListener('visibilitychange', onVis);
+        parts.onVis = onVis;
+        parts.audio = { actx, osc };
+        // 音频线程不受后台标签页定时器节流影响：用 AudioWorklet 驱动 tick，
+        // 即使 Worker 计时被节流也能持续渲染动作，避免连续截到相同画面。
+        try {
+          const wcode = 'class EDPTick extends AudioWorkletProcessor{constructor(){super();this.n=0}process(){if((this.n++&7)===0)this.port.postMessage(1);return true}}registerProcessor("edp-tick",EDPTick);';
+          const wurl = URL.createObjectURL(new Blob([wcode], { type: 'text/javascript' }));
+          actx.audioWorklet
+            .addModule(wurl)
+            .then(() => {
+              URL.revokeObjectURL(wurl);
+              if (keepAlive !== parts) return;
+              const node = new AudioWorkletNode(actx, 'edp-tick');
+              node.port.onmessage = tick;
+              node.connect(actx.destination);
+              parts.worklet = node;
+            })
+            .catch(() => URL.revokeObjectURL(wurl));
+        } catch {
+          /* 不支持 AudioWorklet 时忽略 */
+        }
+      }
+    } catch {
+      /* 忽略 */
+    }
+    let pump = null;
+    try {
+      const code = 'let id=null;self.onmessage=e=>{if(e.data==="start"){clearInterval(id);id=setInterval(()=>postMessage(1),33);}else if(e.data==="stop"){clearInterval(id);id=null;}};';
+      const w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+      w.onmessage = tick;
+      w.postMessage('start');
+      pump = w;
+    } catch {
+      /* CSP 阻止 Worker 时回退为节流定时器 */
+    }
+    if (!pump) {
+      const timer = setInterval(tick, 120);
+      parts.timer = timer;
+    } else {
+      parts.worker = pump;
+    }
+    // 后台标签页定时器会被节流（1 秒甚至 1 分钟）：放宽 PIXI 的帧间隔上限，
+    // 让每次被唤醒时按真实流逝时间推进动作，避免动作只走一小步、连续截到几乎相同的画面。
+    // 注意：不同 PIXI 版本分别使用 _maxElapsedMS 或 maxElapsedMS，两者都设置以兼容。
+    try {
+      if (app.ticker) {
+        parts.prevMaxElapsed = app.ticker._maxElapsedMS;
+        parts.prevMaxElapsedPub = app.ticker.maxElapsedMS;
+        app.ticker._maxElapsedMS = 60000;
+        app.ticker.maxElapsedMS = 60000;
+      }
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (app.ticker && app.ticker.stop) {
+        app.ticker.stop();
+        parts.tickerStopped = true;
+      }
+    } catch {
+      /* 忽略 */
+    }
+    keepAlive = parts;
+  }
+
+  function stopKeepAlive() {
+    if (!keepAlive) return;
+    const p = keepAlive;
+    keepAlive = null;
+    try {
+      p.worker && (p.worker.postMessage('stop'), p.worker.terminate());
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      p.timer && clearInterval(p.timer);
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (p.worklet) {
+        p.worklet.port.onmessage = null;
+        p.worklet.disconnect();
+      }
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (p.onVis) document.removeEventListener('visibilitychange', p.onVis);
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      (p.driven || []).forEach((d) => {
+        try {
+          if (d.hadAuto) d.holder.autoUpdate = d.prevAuto;
+        } catch {
+          /* 忽略 */
+        }
+      });
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (p.audio) {
+        p.audio.osc.stop();
+        p.audio.actx.close();
+      }
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (p.tickerStopped && p.app && p.app.ticker && p.app.ticker.start) p.app.ticker.start();
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      if (p.app && p.app.ticker) {
+        if (Number.isFinite(p.prevMaxElapsed)) p.app.ticker._maxElapsedMS = p.prevMaxElapsed;
+        if (Number.isFinite(p.prevMaxElapsedPub)) p.app.ticker.maxElapsedMS = p.prevMaxElapsedPub;
+      }
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  // 全组合任务：标准待机 + 每个动作（可选默认表情）× 每个表情；无表情模型退化为逐姿势截图
+  function buildFullTasks(state) {
+    const tasks = [{ motion: null, expr: null }];
+    const motionKeys = Object.keys(state.motions || {});
+    if (!state.expressions.length) {
+      for (const mk of motionKeys) tasks.push({ motion: mk, expr: null });
+      return tasks;
+    }
+    const includePlain = ui.optPlain.checked;
+    for (const mk of motionKeys) {
+      if (includePlain) tasks.push({ motion: mk, expr: null });
+      for (const e of state.expressions) tasks.push({ motion: mk, expr: e.name });
+    }
+    return tasks;
+  }
+
+  // 当前选中的动作/表情（下拉触发器文本即原始键名；空文本=未选=标准待机/默认表情）
+  function motionSelectTrigger() {
+    return orderedSelectTriggers()[2] || null;
+  }
+  function exprSelectTrigger() {
+    return orderedSelectTriggers()[3] || null;
+  }
+  function currentMotionName(state) {
+    const t = motionSelectTrigger();
+    const txt = t ? (t.textContent || '').trim() : '';
+    if (!txt) return null;
+    const keys = state.motions ? Object.keys(state.motions) : [];
+    if (keys.includes(txt)) return txt;
+    return keys.find((k) => txt.includes(k) || k.includes(txt)) || null;
+  }
+  function currentExpressionName(state) {
+    const t = exprSelectTrigger();
+    const txt = t ? (t.textContent || '').trim() : '';
+    if (!txt || txt === '---') return null;
+    const hit = (state.expressions || []).find((e) => e.name === txt);
+    return hit ? hit.name : null;
+  }
+
+  // 共享执行循环：重置→稳定→测缩放→逐任务截图→打包/散下载
+  async function runTasks(state, tasks, base, suffix) {
+    run.active = true;
+    run.paused = false;
+    setPauseUI(false);
+    run.ac = new AbortController();
+    const signal = run.ac.signal;
+    const zipOk = ui.optZip.checked && typeof window.JSZip !== 'undefined';
+    const { w: outW, h: outH } = getOutputSize();
+
+    setRunningUI(true);
+    setSiteBatchButtonDisabled(true);
+    let progTimer = setInterval(() => setSiteBatchButtonDisabled(true), 500);
+    try {
+      startKeepAlive(state.handle.getApp && state.handle.getApp(), () => {
+        try {
+          return state.handle.getModels ? state.handle.getModels() : [];
+        } catch {
+          return [];
+        }
+      });
+    } catch {
+      /* 忽略 */
+    }
+    let done = 0;
+    let total = tasks.length;
+    let zip = null;
+    const loose = [];
+
+    try {
+      if (state.onReload) {
+        try {
+          state.onReload();
+        } catch {
+          /* 忽略 */
+        }
+      }
+      await stabilize(state, signal);
+      if (signal.aborted) throw new Error('Cancelled');
+      if (ui.optFast.checked) {
+        // 快速模式下起始等待很短，额外留一点时间让重载后的画面就绪再测缩放
+        await workerSleep(500);
+        forceRender(state.handle.getApp && state.handle.getApp());
+      }
+
+      zip = zipOk ? new window.JSZip() : null;
+      const usedNames = new Set();
+
+      // 基准构图：标准待机、画面已稳定时测定，供逐帧离群校验回退用
+      let zoom = null;
+      if (ui.optZoom.checked) {
+        const app = state.handle.getApp && state.handle.getApp();
+        const view = app && (app.view || app.canvas);
+        zoom = headZoomFromHead(view ? measureHeadRect(view) : null, outW, outH);
+      }
+
+      // 快速模式：并行预热本批动作文件（同时缓存时长），减少逐个等待加载的时间
+      if (ui.optFast.checked) {
+        const needed = [...new Set(tasks.map((t) => t.motion).filter(Boolean))];
+        for (let i = 0; i < needed.length; i += 8) {
+          if (signal.aborted) break;
+          await Promise.all(needed.slice(i, i + 8).map((k) => motionDurationMs(state, k)));
+        }
+      }
+
+      for (const task of tasks) {
+        await pauseGate(signal);
+        if (siteBatchRunning()) throw new Error('Cancelled');
+        setProgress(done, tasks.length, taskLabel(task));
+
+        if (task.motion) state.handle.internalPlayMotion(task.motion);
+        await applyExpression(state, task.expr);
+        await stabilize(state, signal, task.motion, task.expr);
+        if (signal.aborted) throw new Error('Cancelled');
+
+        // 逐帧构图：按当前画面的头部宽度归一化，消除动作自带缩放/位移
+        const z = frameZoomFor(state, outW, outH, zoom);
+        const blob = await captureFrame(state, outW, outH, z);
+        if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+        if (blob) {
+          // 保证文件名唯一，避免同名条目在 ZIP 中互相覆盖
+          let short = shortFileName(task);
+          const stem = short.replace(/\.png$/i, '');
+          for (let n = 2; usedNames.has(short); n++) short = `${stem}_${n}.png`;
+          usedNames.add(short);
+          if (zip) zip.file(`${base}/${short}`, blob);
+          else loose.push({ name: `${base}_${short}`, blob });
+        }
+        done++;
+        setProgress(done, tasks.length, taskLabel(task));
+      }
+
+      if (zip) {
+        setProgress(tasks.length, tasks.length, '正在打包 ZIP …');
+        const out = await zip.generateAsync({ type: 'blob' });
+        downloadBlob(out, `${base}_差分_${suffix}.zip`);
+      } else {
+        loose.forEach((f, i) => setTimeout(() => downloadBlob(f.blob, f.name), i * 300));
+      }
+      setProgress(tasks.length, tasks.length, '完成');
+    } catch (err) {
+      if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') console.error('[表情差分助手]', err);
+      // 终止时把已经截完的部分也打包下载，避免白跑
+      let packaged = false;
+      try {
+        if (zip && Object.keys(zip.files).length) {
+          setProgress(done, total, '正在打包已生成的部分…');
+          const out = await zip.generateAsync({ type: 'blob' });
+          downloadBlob(out, `${base}_差分_${suffix}_部分.zip`);
+          packaged = true;
+        } else if (loose.length) {
+          loose.forEach((f, i) => setTimeout(() => downloadBlob(f.blob, f.name), i * 300));
+          packaged = true;
+        }
+      } catch {
+        /* 忽略打包失败 */
+      }
+      setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
+    } finally {
+      clearInterval(progTimer);
+      stopKeepAlive();
+      try {
+        state.handle.internalReset && state.handle.internalReset();
+      } catch {
+        /* 忽略 */
+      }
+      run.active = false;
+      run.paused = false;
+      run.ac = null;
+      setSiteBatchButtonDisabled(false);
+      setTimeout(() => setRunningUI(false), 1200);
+    }
+  }
+
+  async function runBatch() {
+    if (run.active || matching) return;
+    const state = readPageState();
+    if (!state) return alert('未检测到已加载的模型，请先选择角色与模型。');
+    const motionKeys = state.motions ? Object.keys(state.motions) : [];
+    if (!motionKeys.length) return alert('该模型没有可用动作。');
+    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    const base = sanitize(state.customName && state.customName.trim() ? state.customName.trim() : state.selectedModel || 'model');
+
+    if (!state.expressions.length) {
+      // 无表情模型：对每个姿势各截一张
+      await runTasks(state, buildFullTasks(state), base, '姿势');
+      return;
+    }
+
+    setRunningUI(true);
+    setProgLabel('正在智能匹配…');
+    let matches;
+    matching = true;
+    // 匹配阶段也支持终止：进度回调里检查中断信号
+    run.ac = new AbortController();
+    try {
+      matches = await computeSmartMatches(state, (i, n) => {
+        if (run.ac && run.ac.signal.aborted) throw new Error('Cancelled');
+        setProgLabel(`正在智能匹配 ${i}/${n} …`);
+      });
+    } catch (e) {
+      matching = false;
+      run.ac = null;
+      setRunningUI(false);
+      if (e && e.message !== 'Cancelled') alert('智能匹配失败：' + (e && e.message ? e.message : e));
+      else setProgLabel('已终止');
+      return;
+    }
+    matching = false;
+    const tasks = [{ motion: null, expr: null }];
+    for (const m of matches) tasks.push({ motion: m.motion, expr: m.expr });
+    await runTasks(state, tasks, base, '智能匹配');
+  }
+
+  // 按选择框范围下载：当前动作×当前表情 / ×全部表情 / 全部动作×当前表情 / 全部×全部
+  async function runScope() {
+    if (run.active || matching) return;
+    const state = readPageState();
+    if (!state) return alert('未检测到已加载的模型，请先选择角色与模型。');
+    const motionKeys = state.motions ? Object.keys(state.motions) : [];
+    if (!motionKeys.length) return alert('该模型没有可用动作。');
+    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    const scope = ui.scopeSel.value;
+    const curM = currentMotionName(state);
+    const curE = currentExpressionName(state);
+    const base = sanitize(state.customName && state.customName.trim() ? state.customName.trim() : state.selectedModel || 'model');
+
+    if (scope === 'cur_cur') {
+      await downloadMatchFrame(state, curM, curE);
+      return;
+    }
+    let tasks;
+    let suffix;
+    if (scope === 'cur_alle') {
+      tasks = [];
+      if (ui.optPlain.checked) tasks.push({ motion: curM, expr: null });
+      if (state.expressions.length) {
+        for (const e of state.expressions) tasks.push({ motion: curM, expr: e.name });
+      }
+      if (!tasks.length) tasks.push({ motion: curM, expr: null });
+      suffix = '当前动作全部表情';
+    } else if (scope === 'alle_cur') {
+      tasks = [];
+      if (ui.optPlain.checked) tasks.push({ motion: null, expr: null });
+      for (const mk of motionKeys) tasks.push({ motion: mk, expr: curE });
+      suffix = '当前表情全部动作';
+    } else {
+      tasks = buildFullTasks(state);
+      suffix = state.expressions.length ? '全部表情组合' : '姿势';
+      if (!confirm(`将生成 ${tasks.length} 张图片。\n数量较多时建议勾选「快速生成」和「打包成 ZIP」。\n确定继续吗？`)) {
+        return;
+      }
+    }
+    await runTasks(state, tasks, base, suffix);
+  }
+
+  /* ===================== 全服装 / OurNotes 一键差分 ===================== */
+
+  // 合成一次完整的指针+鼠标事件（Radix 选项靠 pointerup/mouseup 选中，单纯 .click() 无效）
+  async function clickElement(el) {
+    const o = { bubbles: true, cancelable: true, composed: true, pointerId: 1, isPrimary: true, button: 0, buttons: 1 };
+    el.dispatchEvent(new PointerEvent('pointerdown', o));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    el.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('click', { ...o, buttons: 0 }));
+    await workerSleep(150);
+  }
+
+  // 按 DOM 顺序定位控制面板下拉（GBP 与 OurNotes 结构一致）：
+  // [0]=角色 [1]=服装/模型 [2]=动作 [3]=表情，最后一个含“×”的是输出尺寸，需排除。
+  // 标签文本在页面上可能重复，故不用文本匹配，改用顺序更可靠。
+  function orderedSelectTriggers() {
+    return Array.from(document.querySelectorAll('button[role="combobox"][data-slot="select-trigger"]'))
+      .filter((b) => !/×/.test((b.textContent || '').trim()));
+  }
+  function charSelectTrigger() {
+    return orderedSelectTriggers()[0] || null;
+  }
+  function costumeSelectTrigger() {
+    return orderedSelectTriggers()[1] || null;
+  }
+
+  async function openDropdown(trigger) {
+    await clickElement(trigger);
+    await sleep(400);
+    return Array.from(document.querySelectorAll('[role="option"]'));
+  }
+
+  function closeDropdown() {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+
+  // 读取下拉的全部选项文本（服装/角色），过滤占位项
+  async function readDropdownOptions(trigger) {
+    const opts = await openDropdown(trigger);
+    const texts = opts
+      .map((o) => (o.textContent || '').trim())
+      .filter((t) => t && t !== '---' && !/请选择|未找到|加载/.test(t));
+    closeDropdown();
+    await sleep(200);
+    return texts;
+  }
+
+  async function selectDropdownOption(trigger, text) {
+    const opts = await openDropdown(trigger);
+    const opt = opts.find((o) => (o.textContent || '').trim() === text);
+    if (!opt) { closeDropdown(); throw Error(`未找到选项：${text}`); }
+    await clickElement(opt);
+    await sleep(300);
+  }
+
+  // 等待指定模型加载完成；无表情模型同样返回（按姿势截图），超时抛错
+  async function waitForModel(costumeText, signal) {
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+      if (signal.aborted) throw Error('Cancelled');
+      const st = readPageState();
+      if (st && st.selectedModel === costumeText && st.motions && Object.keys(st.motions).length > 0) {
+        return st;
+      }
+      await sleep(400);
+    }
+    throw Error(`模型加载超时：${costumeText}`);
+  }
+
+  /* ===================== 角色/服装勾选下载 ===================== */
+
+  function sourceButton(src) {
+    const re = src === 'ournotes' ? /our\s*notes/i : /girls\s*band\s*party|gbp/i;
+    return Array.from(document.querySelectorAll('button')).find((b) => re.test((b.textContent || '').trim()));
+  }
+
+  async function ensureSource(src) {
+    const btn = sourceButton(src);
+    if (btn) {
+      await clickElement(btn);
+      await sleep(1000);
+    }
+  }
+
+  function closePicker() {
+    ui.picker.classList.remove('open');
+  }
+
+  async function openPicker() {
+    if (run.active || matching || ui.pkPick.loading) return;
+    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    ui.picker.classList.add('open');
+    // 已加载过则保留上次的勾选状态，直接复用
+    if (ui.pkPick.chars.length) {
+      renderPicker();
+      return;
+    }
+    await loadPickerChars(ui.pkPick.source || 'gbp');
+  }
+
+  async function loadPickerChars(src) {
+    if (ui.pkPick.loading) return;
+    ui.pkPick.loading = true;
+    ui.pkPick.source = src;
+    ui.pkPick.chars = [];
+    pkExpanded.clear();
+    ui.pkSrc.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.getAttribute('data-src') === src));
+    ui.pkList.innerHTML = '<div class="pk-loading">正在加载角色列表…</div>';
+    ui.pkOk.disabled = true;
+    try {
+      await ensureSource(src);
+      const charTrigger = charSelectTrigger();
+      if (!charTrigger) throw Error('未找到角色下拉框');
+      const names = await readDropdownOptions(charTrigger);
+      ui.pkPick.chars = names.map((n) => ({ name: n, checked: false, costumes: null }));
+      renderPicker();
+    } catch (e) {
+      ui.pkList.textContent = '加载失败：' + (e.message || e);
+    } finally {
+      ui.pkPick.loading = false;
+    }
+  }
+
+  async function loadCostumesFor(c) {
+    try {
+      const charTrigger = charSelectTrigger();
+      await selectDropdownOption(charTrigger, c.name);
+      await sleep(800);
+      const costTrigger = costumeSelectTrigger();
+      const list = costTrigger ? await readDropdownOptions(costTrigger) : [];
+      c.costumes = list.map((n) => ({ name: n, checked: c.checked }));
+    } catch {
+      c.costumes = [];
+    }
+  }
+
+  function updatePkOk() {
+    let chars = 0;
+    let costumes = 0;
+    for (const c of ui.pkPick.chars) {
+      if (!c.checked) continue;
+      if (c.costumes) {
+        const on = c.costumes.filter((x) => x.checked).length;
+        if (on > 0) {
+          chars++;
+          costumes += on;
+        }
+      } else {
+        chars++;
+      }
+    }
+    if (ui.pkOk) ui.pkOk.disabled = chars === 0;
+    if (ui.pkSum) ui.pkSum.textContent = chars ? `已选 ${chars} 个角色${costumes ? ` · ${costumes} 套服装` : ''}` : '未选择角色';
+  }
+
+  const pkExpanded = new Set(); // 已展开服装的角色名，重渲染时保持
+
+  function renderPicker() {
+    ui.pkList.textContent = '';
+    const costLabel = ui.pkPick.source === 'ournotes' ? '模型' : '服装';
+    for (const c of ui.pkPick.chars) {
+      const row = document.createElement('div');
+      row.className = 'pk-char';
+      const hd = document.createElement('div');
+      hd.className = 'pk-char-hd';
+      const lab = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = c.checked;
+      if (c.costumes && c.costumes.length) {
+        const on = c.costumes.filter((x) => x.checked).length;
+        cb.indeterminate = on > 0 && on < c.costumes.length;
+      }
+      cb.addEventListener('change', () => {
+        c.checked = cb.checked;
+        cb.indeterminate = false;
+        // 父项勾选状态同步到全部子项
+        if (c.costumes) {
+          for (const co of c.costumes) co.checked = cb.checked;
+          row.querySelectorAll('.pk-cos input').forEach((el) => {
+            el.checked = cb.checked;
+            el.indeterminate = false;
+          });
+        }
+        updatePkOk();
+      });
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = c.name;
+      lab.appendChild(cb);
+      lab.appendChild(nm);
+      const exp = document.createElement('button');
+      exp.className = 'pk-exp';
+      exp.textContent = pkExpanded.has(c.name) ? '▾' : '▸';
+      exp.title = `展开/收起${costLabel}`;
+      exp.addEventListener('click', async () => {
+        if (pkExpanded.has(c.name)) {
+          pkExpanded.delete(c.name);
+          renderPicker();
+          return;
+        }
+        pkExpanded.add(c.name);
+        if (!c.costumes) {
+          renderPicker(); // 先显示加载中（展开不改变父项勾选）
+          await loadCostumesFor(c);
+        }
+        renderPicker(); // 已加载过的直接展开，保留原有勾选状态
+      });
+      hd.appendChild(lab);
+      hd.appendChild(exp);
+      row.appendChild(hd);
+      if (pkExpanded.has(c.name)) {
+        if (c.costumes === null) {
+          const ld = document.createElement('div');
+          ld.className = 'pk-loading';
+          ld.textContent = `正在加载${costLabel}…`;
+          row.appendChild(ld);
+        } else if (!c.costumes.length) {
+          const ld = document.createElement('div');
+          ld.className = 'pk-loading';
+          ld.textContent = `无${costLabel}`;
+          row.appendChild(ld);
+        } else {
+          const box = document.createElement('div');
+          box.className = 'pk-cos open';
+          for (const co of c.costumes) {
+            const l2 = document.createElement('label');
+            const cb2 = document.createElement('input');
+            cb2.type = 'checkbox';
+            cb2.checked = co.checked;
+            cb2.addEventListener('change', () => {
+              co.checked = cb2.checked;
+              // 子项变化后回写父项：全选/全不选/部分
+              if (c.costumes) {
+                const on = c.costumes.filter((x) => x.checked).length;
+                c.checked = on > 0;
+                cb.checked = on > 0;
+                cb.indeterminate = on > 0 && on < c.costumes.length;
+                updatePkOk();
+              }
+            });
+            l2.appendChild(cb2);
+            l2.appendChild(document.createTextNode(co.name));
+            box.appendChild(l2);
+          }
+          row.appendChild(box);
+        }
+      }
+      ui.pkList.appendChild(row);
+    }
+    updatePkOk();
+  }
+
+  function pickerSelectAll(on) {
+    for (const c of ui.pkPick.chars) {
+      c.checked = on;
+      if (c.costumes) for (const co of c.costumes) co.checked = on;
+    }
+    renderPicker();
+  }
+
+  function startPickerDownload() {
+    const chars = ui.pkPick.chars.filter((c) => c.checked);
+    if (!chars.length) return;
+    const src = ui.pkPick.source;
+    const mode = ui.pkPick.mode || 'smart';
+    closePicker();
+    runSelection(src, chars, mode);
+  }
+
+  // 按勾选的角色×服装导出（未展开服装的角色=其全部服装）
+  async function runSelection(source, charSelections, mode = 'smart') {
+    if (run.active) return;
+    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    if (typeof window.JSZip === 'undefined') return alert('JSZip 未加载，无法打包。');
+    const { w: outW, h: outH } = getOutputSize();
+    const zip = new window.JSZip();
+    run.active = true;
+    run.paused = false;
+    setPauseUI(false);
+    run.ac = new AbortController();
+    const signal = run.ac.signal;
+    setRunningUI(true);
+    setSiteBatchButtonDisabled(true);
+    const progTimer = setInterval(() => setSiteBatchButtonDisabled(true), 500);
+    let done = 0;
+
+    try {
+      await ensureSource(source);
+      const charTrigger = charSelectTrigger();
+      const costTrigger = costumeSelectTrigger();
+      if (!charTrigger || !costTrigger) throw Error('未找到角色/服装下拉框');
+      const failed = [];
+      const usedNames = new Set();
+
+      for (const c of charSelections) {
+        await pauseGate(signal);
+        try {
+          await selectDropdownOption(charTrigger, c.name);
+          await sleep(600);
+          const costumes = c.costumes
+            ? c.costumes.filter((x) => x.checked).map((x) => x.name)
+            : await readDropdownOptions(costTrigger);
+          if (!costumes.length) continue;
+          for (const cname of costumes) {
+            await pauseGate(signal);
+            try {
+              await selectDropdownOption(costTrigger, cname);
+              const state = await waitForModel(cname, signal);
+              // 每套服装加载后重新挂载保活泵：换模型会销毁旧的 PIXI app，
+              // 只在开始时启动一次会导致 keepAlive 挂在失效的 app 上（或根本没启动），
+              // 快速模式因此整批退化成慢速实时等待。
+              try {
+                startKeepAlive(state.handle.getApp && state.handle.getApp(), () => {
+                  try {
+                    return state.handle.getModels ? state.handle.getModels() : [];
+                  } catch {
+                    return [];
+                  }
+                });
+              } catch {
+                /* 忽略 */
+              }
+              const app = state.handle.getApp && state.handle.getApp();
+              // 刚加载完先渲染一帧再测构图，避免测到加载中的空白/半成品画面
+              await workerSleep(500);
+              forceRender(app);
+              const view = app && (app.view || app.canvas);
+              const zoom = headZoomFromHead(view ? measureHeadRect(view) : null, outW, outH);
+              const tasks = [];
+              if (mode === 'full' || !state.expressions.length) {
+                tasks.push(...buildFullTasks(state));
+              } else {
+                tasks.push({ motion: null, expr: null });
+                const matches = await computeSmartMatches(state, () => {});
+                for (const m of matches) tasks.push({ motion: m.motion, expr: m.expr });
+              }
+              const folder = `${sanitize(c.name.split(' ')[0])}_${sanitize(cname)}`;
+              for (const task of tasks) {
+                await pauseGate(signal);
+                if (siteBatchRunning()) throw Error('Cancelled');
+                if (task.motion) state.handle.internalPlayMotion(task.motion);
+                await applyExpression(state, task.expr);
+                await stabilize(state, signal, task.motion, task.expr);
+                if (signal.aborted) throw Error('Cancelled');
+                const z = frameZoomFor(state, outW, outH, zoom);
+                const blob = await captureFrame(state, outW, outH, z);
+                if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+                if (blob) {
+                  // 同文件夹内同名条目会互相覆盖，这里自动追加序号
+                  let short = shortFileName(task);
+                  const stem = short.replace(/\.png$/i, '');
+                  for (let n = 2; usedNames.has(`${folder}/${short}`); n++) short = `${stem}_${n}.png`;
+                  usedNames.add(`${folder}/${short}`);
+                  zip.file(`${folder}/${short}`, blob);
+                }
+                setProgress(++done, 0, folder);
+              }
+            } catch (e) {
+              if (e && e.message === 'Cancelled') throw e;
+              failed.push(`${cname}：${e.message || e}`);
+            }
+          }
+        } catch (e) {
+          if (e && e.message === 'Cancelled') throw e;
+          failed.push(`${c.name}：${e.message || e}`);
+        }
+      }
+
+      setProgress(done, 0, '正在打包 ZIP …');
+      const out = await zip.generateAsync({ type: 'blob' });
+      downloadBlob(out, '勾选角色服装差分.zip');
+      const notes = failed.length ? `失败 ${failed.length} 项` : '';
+      setProgress(done, 0, `完成${notes ? '（' + notes + '）' : ''}`);
+      if (failed.length) console.warn('[表情差分助手] 失败项：', failed);
+    } catch (err) {
+      if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') { console.error('[表情差分助手]', err); alert('生成失败：' + (err.message || err)); }
+      // 终止时把已生成的部分也打包下载
+      let packaged = false;
+      try {
+        if (Object.keys(zip.files).length) {
+          setProgress(done, 0, '正在打包已生成的部分…');
+          const out = await zip.generateAsync({ type: 'blob' });
+          downloadBlob(out, '勾选角色服装差分_部分.zip');
+          packaged = true;
+        }
+      } catch {
+        /* 忽略打包失败 */
+      }
+      setProgress(done, 0, packaged ? '已终止 · 部分结果已导出' : '已终止');
+    } finally {
+      clearInterval(progTimer);
+      stopKeepAlive();
+      try { readPageState()?.handle?.internalReset?.(); } catch { /* 忽略 */ }
+      run.active = false;
+      run.paused = false;
+      run.ac = null;
+      setSiteBatchButtonDisabled(false);
+      setTimeout(() => setRunningUI(false), 1200);
+    }
+  }
+
+  /* ============================ 面板 UI ============================ */
+
+  const ui = {};
+  const LS_KEY = 'edp.panel.v3';
+
+  function loadPrefs() {
+    try {
+      return JSON.parse(localStorage.getItem(LS_KEY)) || {};
+    } catch {
+      return {};
+    }
+  }
+
+  function savePrefs() {
+    try {
+      const rect = ui.host.getBoundingClientRect();
+      localStorage.setItem(
+        LS_KEY,
+        JSON.stringify({
+          zip: ui.optZip.checked,
+          fast: ui.optFast.checked,
+          delay: Number(ui.optDelay.value) || 0.1,
+          plain: ui.optPlain.checked,
+          zoom: ui.optZoom.checked,
+          outW: ui.optOutW.value,
+          outH: ui.optOutH.value,
+          tfX: ui.optTfX.value,
+          tfY: ui.optTfY.value,
+          tfS: ui.optTfS.value,
+          scope: ui.scopeSel.value,
+          collapsed: ui.panel.classList.contains('collapsed'),
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+        })
+      );
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function mountPanel() {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483000;';
+    // 跟随站点明暗主题
+    const syncTheme = () => {
+      try {
+        const de = document.documentElement;
+        const dark = de.classList.contains('dark') || document.body.classList.contains('dark') || de.getAttribute('data-theme') === 'dark';
+        host.classList.toggle('dark', dark);
+      } catch {
+        /* 忽略 */
+      }
+    };
+    syncTheme();
+    try {
+      const themeObs = new MutationObserver(syncTheme);
+      themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+      themeObs.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+    } catch {
+      /* 忽略 */
+    }
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          --edp-accent: #E5004F;
+          --edp-accent-soft: rgba(229,0,79,.08);
+          --edp-accent-line: rgba(229,0,79,.24);
+          --edp-bg: rgba(255,255,255,.94);
+          --edp-card: #ffffff;
+          --edp-text: #2b2b33;
+          --edp-muted: #6b7280;
+          --edp-line: rgba(0,0,0,.07);
+          --edp-soft: rgba(0,0,0,.04);
+          --edp-shadow: 0 12px 32px rgba(31,28,37,.14), 0 2px 8px rgba(31,28,37,.06);
+        }
+        :host(.dark) {
+          --edp-accent: #ff76a7;
+          --edp-accent-soft: rgba(255,118,167,.13);
+          --edp-accent-line: rgba(255,118,167,.32);
+          --edp-bg: rgba(31,28,37,.95);
+          --edp-card: #2a2732;
+          --edp-text: #e8e6ee;
+          --edp-muted: #a8a4b3;
+          --edp-line: rgba(255,255,255,.1);
+          --edp-soft: rgba(255,255,255,.06);
+          --edp-shadow: 0 14px 38px rgba(0,0,0,.5), 0 2px 8px rgba(0,0,0,.3);
+        }
+        * { box-sizing: border-box; font-family: 'M PLUS Rounded 1c', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+        .panel { width: min(300px, calc(100vw - 32px)); border-radius: 16px; background: var(--edp-bg); color: var(--edp-text);
+          border:1px solid var(--edp-line); box-shadow: var(--edp-shadow); overflow:hidden; backdrop-filter: blur(10px); }
+        .hd { display:flex; align-items:center; gap:8px; padding:11px 14px; cursor:move; user-select:none;
+          background: var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
+        .hd b { font-size:13px; color:var(--edp-accent); font-weight:700; letter-spacing:.02em; }
+        .dot { width:8px; height:8px; border-radius:50%; background:var(--edp-accent); flex:none; box-shadow:0 0 0 3px var(--edp-accent-soft); }
+        .sp { flex:1; }
+        .mini { border:none; background:var(--edp-soft); color:var(--edp-accent); width:22px; height:22px; border-radius:7px;
+          cursor:pointer; font-size:13px; line-height:1; transition:background .15s ease; }
+        .mini:hover { background:var(--edp-accent-soft); }
+        .bd { padding:12px; display:flex; flex-direction:column; gap:9px; }
+        .collapsed .bd { display:none; }
+        .status { font-size:11px; line-height:1.5; color:var(--edp-muted); background:var(--edp-soft); border:1px solid var(--edp-line);
+          border-radius:10px; padding:6px 9px; word-break:break-all; }
+        .opts { display:flex; flex-direction:column; gap:7px; font-size:12px; color:var(--edp-text); }
+        .opts label { display:flex; align-items:center; gap:7px; cursor:pointer; }
+        .opts input[type=checkbox] { width:15px; height:15px; margin:0; accent-color: var(--edp-accent); cursor:pointer; }
+        .size-row { flex-wrap:wrap; color:var(--edp-muted); }
+        .size-row .u { color:var(--edp-muted); font-size:11px; }
+        .size-presets { display:flex; gap:6px; }
+        .size-presets button { flex:1; height:26px; border:1px solid var(--edp-accent-line); background:var(--edp-card);
+          color:var(--edp-muted); border-radius:8px; font-size:11px; font-weight:600; cursor:pointer; transition:all .15s ease; }
+        .size-presets button:hover { color:var(--edp-accent); background:var(--edp-accent-soft); }
+        .size-presets button.on { color:#fff; background:#E5004F; border-color:#E5004F; }
+        .num { width:56px; height:26px; border:1px solid var(--edp-accent-line); border-radius:8px; padding:0 7px;
+          font-size:12px; color:var(--edp-text); background:var(--edp-card); transition:border-color .15s ease, box-shadow .15s ease; }
+        .num.sm { width:50px; font-size:11px; padding:0 5px; }
+        .num::-webkit-outer-spin-button, .num::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
+        .num { appearance:textfield; -moz-appearance:textfield; }
+        .num:focus { outline:none; border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
+        .act { border:none; border-radius:999px; height:40px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
+          transition: transform .12s ease, box-shadow .12s ease; }
+        .act:active { transform: scale(.975); }
+        .act:disabled { opacity:.45; cursor:not-allowed; }
+        .primary { background:#E5004F; color:#fff; box-shadow:0 6px 16px rgba(229,0,79,.28); }
+        .primary:hover:not(:disabled) { box-shadow:0 9px 22px rgba(229,0,79,.4); }
+        .secondary { background:transparent; color:var(--edp-accent); border:1.5px dashed var(--edp-accent-line); }
+        .secondary:hover:not(:disabled) { background:var(--edp-accent-soft); }
+        .ghost { background:var(--edp-card); color:var(--edp-muted); border:1px solid var(--edp-line); border-radius:12px; height:34px;
+          font-size:12px; font-weight:600; }
+        .ghost:hover:not(:disabled) { color:var(--edp-accent); border-color:var(--edp-accent-line); background:var(--edp-accent-soft); }
+        .scope-row { display:flex; gap:8px; align-items:stretch; }
+        .sel { flex:1; min-width:0; height:34px; border:1px solid var(--edp-accent-line); border-radius:10px;
+          background:var(--edp-card); color:var(--edp-text); font-size:12px; padding:0 8px; cursor:pointer; outline:none; }
+        .sel:focus { border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
+        .scope-row .act { flex:none; width:64px; }
+        .danger { background:rgba(220,38,38,.1); color:#dc2626; font-size:12px; height:32px; border-radius:10px; }
+        .btn-row { display:flex; gap:8px; }
+        .btn-row .act { flex:1; }
+        .warn { background:rgba(217,119,6,.12); color:#d97706; font-size:12px; height:32px; border-radius:10px; }
+        .warn.paused { background:rgba(22,163,74,.14); color:#16a34a; }
+        .preview { display:none; max-height:420px; overflow:auto; border:1px solid var(--edp-line); border-radius:12px;
+          padding:10px; font-size:11px; color:var(--edp-muted); background:var(--edp-card); }
+        .preview.open { display:block; }
+        .pv-head { font-weight:700; color:var(--edp-accent); margin-bottom:8px; font-size:11px; }
+        .pv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(96px, 1fr)); gap:8px; }
+        .pv-card { position:relative; display:flex; flex-direction:column; background:#f7efe4; border:1px solid rgba(0,0,0,.08);
+          border-radius:9px; overflow:hidden; cursor:pointer; transition:box-shadow .12s ease, transform .12s ease; }
+        .pv-card:hover { box-shadow:0 4px 14px rgba(0,0,0,.14); transform:translateY(-1px); }
+        .pv-card.active { box-shadow:0 0 0 2px var(--edp-accent); }
+        .pv-thumb { width:100%; aspect-ratio:1/1; display:flex; align-items:center; justify-content:center; background:#ffffff; overflow:hidden; }
+        .pv-thumb img { width:100%; height:100%; object-fit:contain; display:block; }
+        .pv-ph { color:#b9b0a0; font-size:12px; }
+        .pv-label { padding:4px 3px; text-align:center; font-size:9px; line-height:1.25; color:#2b2b33; word-break:break-all;
+          background:#f7efe4; }
+        .pv-dl { position:absolute; top:4px; right:4px; border:none; background:rgba(255,255,255,.9); color:#6b7280; width:22px; height:22px;
+          border-radius:7px; cursor:pointer; font-size:12px; line-height:1; padding:0; opacity:0; transition:opacity .12s ease, background .12s ease, color .12s ease; }
+        .pv-card:hover .pv-dl { opacity:1; }
+        .pv-dl:hover { background:var(--edp-accent); color:#fff; }
+        .picker { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
+          background:rgba(15,12,20,.5); backdrop-filter: blur(3px); z-index:2; }
+        .picker.open { display:flex; }
+        .pk-card { width:380px; max-width:92vw; max-height:78vh; background:var(--edp-bg); border-radius:16px; display:flex; flex-direction:column;
+          border:1px solid var(--edp-line); box-shadow:0 24px 56px rgba(0,0,0,.35); overflow:hidden; color:var(--edp-text); }
+        .pk-hd { display:flex; align-items:center; gap:8px; padding:12px 14px; border-bottom:1px solid var(--edp-line);
+          font-weight:700; color:var(--edp-accent); font-size:13px; background:var(--edp-accent-soft); }
+        .pk-src { display:flex; gap:6px; padding:8px 12px; border-bottom:1px solid var(--edp-line); }
+        .pk-src button { flex:1; border:1px solid var(--edp-accent-line); background:var(--edp-card); color:var(--edp-muted);
+          border-radius:9px; padding:6px; font-size:12px; cursor:pointer; transition:all .15s ease; }
+        .pk-src button.on { background:#E5004F; color:#fff; border-color:#E5004F; font-weight:600; }
+        .pk-tools { display:flex; gap:6px; padding:6px 12px; border-bottom:1px solid var(--edp-line); }
+        .pk-tools button { flex:1; border:none; background:var(--edp-soft); color:var(--edp-muted); border-radius:7px; padding:5px;
+          font-size:11px; cursor:pointer; transition:color .15s ease, background .15s ease; }
+        .pk-tools button:hover { color:var(--edp-accent); background:var(--edp-accent-soft); }
+        .pk-list { flex:1; overflow:auto; padding:6px 12px; font-size:12px; }
+        .pk-char { padding:5px 0; border-bottom:1px dashed var(--edp-line); }
+        .pk-char-hd { display:flex; align-items:center; gap:6px; padding:3px 4px; margin:0 -4px; border-radius:8px;
+          transition:background .12s ease; }
+        .pk-char-hd:hover { background:var(--edp-accent-soft); }
+        .pk-char-hd label { flex:1; display:flex; align-items:center; gap:7px; cursor:pointer; min-width:0; }
+        .pk-char-hd input { width:14px; height:14px; margin:0; accent-color:var(--edp-accent); }
+        .pk-char-hd .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .pk-exp { border:none; background:var(--edp-soft); color:var(--edp-muted); border-radius:6px; padding:2px 7px; font-size:11px; cursor:pointer; }
+        .pk-exp:hover { color:var(--edp-accent); background:var(--edp-accent-soft); }
+        .pk-cos { display:none; padding:4px 0 3px 22px; flex-wrap:wrap; gap:4px 10px; }
+        .pk-cos.open { display:flex; }
+        .pk-cos label { display:flex; align-items:center; gap:4px; font-size:11px; color:var(--edp-muted); cursor:pointer;
+          padding:2px 7px; border-radius:999px; background:var(--edp-soft); transition:background .12s ease, color .12s ease; }
+        .pk-cos label:hover { background:var(--edp-accent-soft); color:var(--edp-accent); }
+        .pk-cos input { width:13px; height:13px; margin:0; accent-color:var(--edp-accent); }
+        .pk-sum { padding:6px 14px; font-size:11px; color:var(--edp-muted); border-top:1px solid var(--edp-line); text-align:right; }
+        .pk-loading { color:var(--edp-muted); font-size:11px; padding:3px 0 3px 22px; }
+        .pk-ft { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--edp-line); }
+        .pk-ft button { flex:1; border:none; border-radius:11px; height:38px; font-size:13px; font-weight:700; cursor:pointer; transition:filter .15s ease; }
+        .pk-ok { background:#E5004F; color:#fff; box-shadow:0 4px 12px rgba(229,0,79,.3); }
+        .pk-ok:hover:not(:disabled) { filter:brightness(1.06); }
+        .pk-ok:disabled { opacity:.45; cursor:not-allowed; box-shadow:none; }
+        .pk-cc { background:var(--edp-soft); color:var(--edp-muted); }
+        .prog { display:none; flex-direction:column; gap:6px; border:1px solid var(--edp-accent-line); border-radius:11px; padding:9px; background:var(--edp-accent-soft); }
+        .prog.open { display:flex; }
+        .bar { height:6px; border-radius:999px; background:var(--edp-soft); overflow:hidden; }
+        .fill { height:100%; width:0%; background:var(--edp-accent); border-radius:999px; transition:width .3s ease; }
+        .prog.indet .fill { width:40%; transition:none; animation:edpindet 1.2s ease-in-out infinite; }
+        @keyframes edpindet { 0% { transform:translateX(-110%); } 100% { transform:translateX(360%); } }
+        .ptext { font-size:11px; color:var(--edp-accent); font-weight:700; text-align:center; word-break:break-all; }
+        .hint { font-size:10px; color:var(--edp-muted); text-align:center; }
+        .pk-list::-webkit-scrollbar, .preview::-webkit-scrollbar { width:6px; }
+        .pk-list::-webkit-scrollbar-thumb, .preview::-webkit-scrollbar-thumb { background:var(--edp-accent-line); border-radius:999px; }
+      </style>
+      <div class="panel" id="panel">
+        <div class="hd" id="hd">
+          <span class="dot"></span><b>表情差分助手</b><span class="sp"></span>
+          <button class="mini" id="btnCollapse" title="收起/展开">–</button>
+        </div>
+        <div class="bd">
+          <div class="status" id="status">正在检测模型…</div>
+          <div class="opts">
+            <label class="size-row">图片尺寸 <input type="number" id="optOutW" class="num" value="250" min="16" max="4096"> × <input type="number" id="optOutH" class="num" value="250" min="16" max="4096"> <span class="u">px</span></label>
+            <div class="size-presets" id="sizePresets">
+              <button type="button" data-size="200">200×200</button>
+              <button type="button" data-size="250">250×250</button>
+              <button type="button" data-size="300">300×300</button>
+              <button type="button" data-size="400">400×400</button>
+            </div>
+            <label class="size-row" title="在自动构图基础上偏移和缩放：X / Y 为像素，缩放为百分比">微调 X <input type="number" id="optTfX" class="num sm" value="0" min="-2000" max="2000" step="5"> Y <input type="number" id="optTfY" class="num sm" value="0" min="-2000" max="2000" step="5"> 缩放 <input type="number" id="optTfS" class="num sm" value="100" min="10" max="400" step="5"> %</label>
+            <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
+            <label><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.1" min="0.001" max="10" step="any"> 秒）</label>
+            <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
+            <label><input type="checkbox" id="optZoom" checked> 自动构图（半身）</label>
+          </div>
+          <button class="act primary" id="btnSmart">智能匹配并生成</button>
+          <button class="act secondary" id="btnPickChars">选择角色 / 服装</button>
+          <div class="scope-row">
+            <select id="scopeSel" class="sel">
+              <option value="cur_cur" selected>当前动作 × 当前表情</option>
+              <option value="cur_alle">当前动作 × 全部表情</option>
+              <option value="alle_cur">全部动作 × 当前表情</option>
+              <option value="all">全部动作 × 全部表情</option>
+            </select>
+            <button class="act ghost" id="btnScope">下载</button>
+          </div>
+          <button class="act ghost" id="btnPreview">预览匹配效果</button>
+          <div class="preview" id="preview"></div>
+          <div class="prog" id="prog">
+            <div class="bar"><div class="fill" id="progFill"></div></div>
+            <div class="ptext" id="progText"></div>
+            <div class="btn-row">
+              <button class="act warn" id="btnPause">暂停</button>
+              <button class="act danger" id="btnCancel">终止</button>
+            </div>
+          </div>
+          <div class="hint">生成时可切换到其他标签页</div>
+        </div>
+      </div>
+      <div class="picker" id="picker">
+        <div class="pk-card">
+          <div class="pk-hd">选择角色 / 服装<span class="sp" style="flex:1"></span>
+            <button class="mini" id="pkClose" title="关闭">×</button>
+          </div>
+          <div class="pk-src" id="pkSrc">
+            <button data-src="gbp">Girls Band Party</button>
+            <button data-src="ournotes">Our Notes</button>
+          </div>
+          <div class="pk-src" id="pkMode">
+            <button data-mode="smart" class="on">智能匹配</button>
+            <button data-mode="full">全部表情</button>
+          </div>
+          <div class="pk-tools">
+            <button id="pkAll">全选</button>
+            <button id="pkNone">清空</button>
+          </div>
+          <div class="pk-list" id="pkList"></div>
+          <div class="pk-sum" id="pkSum"></div>
+          <div class="pk-ft">
+            <button class="pk-cc" id="pkCancel">取消</button>
+            <button class="pk-ok" id="pkOk">开始下载</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.appendChild(host);
+
+    ui.host = host;
+    ui.panel = root.getElementById('panel');
+    ui.status = root.getElementById('status');
+    ui.btnSmart = root.getElementById('btnSmart');
+    ui.scopeSel = root.getElementById('scopeSel');
+    ui.btnScope = root.getElementById('btnScope');
+    ui.btnPreview = root.getElementById('btnPreview');
+    ui.btnPickChars = root.getElementById('btnPickChars');
+    ui.picker = root.getElementById('picker');
+    ui.pkList = root.getElementById('pkList');
+    ui.pkSum = root.getElementById('pkSum');
+    ui.pkSrc = root.getElementById('pkSrc');
+    ui.pkMode = root.getElementById('pkMode');
+    ui.pkOk = root.getElementById('pkOk');
+    ui.pkPick = { source: null, chars: [], loading: false, mode: 'smart' };
+    document.addEventListener('keydown', (ev) => {
+      // 只响应真实按键：内部关闭下拉时会派发合成的 Escape，不能误关选择器
+      if (ev.isTrusted && ev.key === 'Escape' && ui.picker.classList.contains('open')) closePicker();
+    });
+    ui.preview = root.getElementById('preview');
+    ui.prog = root.getElementById('prog');
+    ui.progFill = root.getElementById('progFill');
+    ui.progText = root.getElementById('progText');
+    ui.btnCancel = root.getElementById('btnCancel');
+    ui.btnPause = root.getElementById('btnPause');
+    ui.optZip = root.getElementById('optZip');
+    ui.optFast = root.getElementById('optFast');
+    ui.optDelay = root.getElementById('optDelay');
+    ui.optPlain = root.getElementById('optPlain');
+    ui.optZoom = root.getElementById('optZoom');
+    ui.optOutW = root.getElementById('optOutW');
+    ui.optOutH = root.getElementById('optOutH');
+    ui.optTfX = root.getElementById('optTfX');
+    ui.optTfY = root.getElementById('optTfY');
+    ui.optTfS = root.getElementById('optTfS');
+    ui.sizePresets = root.getElementById('sizePresets');
+    const syncSizePresets = () => {
+      if (!ui.sizePresets) return;
+      const w = ui.optOutW.value;
+      const h = ui.optOutH.value;
+      Array.from(ui.sizePresets.querySelectorAll('button')).forEach((b) => {
+        const s = b.getAttribute('data-size');
+        b.classList.toggle('on', s === w && s === h);
+      });
+    };
+
+    // 恢复偏好
+    const prefs = loadPrefs();
+    if (typeof prefs.zip === 'boolean') ui.optZip.checked = prefs.zip;
+    if (typeof prefs.fast === 'boolean') ui.optFast.checked = prefs.fast;
+    if (prefs.delay) {
+      let d = prefs.delay > 20 ? prefs.delay / 1000 : Number(prefs.delay);
+      if (!Number.isFinite(d)) d = 0.1;
+      ui.optDelay.value = String(clamp(d, 0.001, 10));
+    }
+    if (typeof prefs.plain === 'boolean') ui.optPlain.checked = prefs.plain;
+    if (typeof prefs.zoom === 'boolean') ui.optZoom.checked = prefs.zoom;
+    if (prefs.outW) ui.optOutW.value = prefs.outW;
+    if (prefs.outH) ui.optOutH.value = prefs.outH;
+    if (prefs.tfX !== undefined) ui.optTfX.value = prefs.tfX;
+    if (prefs.tfY !== undefined) ui.optTfY.value = prefs.tfY;
+    if (prefs.tfS !== undefined) ui.optTfS.value = prefs.tfS;
+    if (prefs.scope) ui.scopeSel.value = prefs.scope;
+    syncSizePresets();
+    if (Number.isFinite(prefs.x) && Number.isFinite(prefs.y)) {
+      host.style.right = 'auto';
+      host.style.bottom = 'auto';
+      host.style.left = `${clamp(prefs.x, 0, window.innerWidth - 60)}px`;
+      host.style.top = `${clamp(prefs.y, 0, window.innerHeight - 40)}px`;
+    }
+    if (prefs.collapsed) {
+      ui.panel.classList.add('collapsed');
+      root.getElementById('btnCollapse').textContent = '+';
+    }
+    if (typeof window.JSZip === 'undefined') {
+      ui.optZip.checked = false;
+      ui.optZip.disabled = true;
+      ui.optZip.parentElement.title = 'JSZip 加载失败，将逐张下载';
+    }
+
+    // 事件
+    ui.btnSmart.addEventListener('click', () => runBatch());
+    ui.btnScope.addEventListener('click', () => runScope());
+    ui.btnCancel.addEventListener('click', () => run.ac && run.ac.abort());
+    ui.btnPause.addEventListener('click', () => {
+      if (!run.active) return;
+      run.paused = !run.paused;
+      setPauseUI(run.paused);
+      if (run.paused) ui.progText.textContent = '已暂停 · 进度已保留，点「继续」从断点恢复';
+    });
+    ui.btnPreview.addEventListener('click', togglePreview);
+    ui.btnPickChars.addEventListener('click', openPicker);
+    ui.sizePresets.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        const s = b.getAttribute('data-size');
+        ui.optOutW.value = s;
+        ui.optOutH.value = s;
+        syncSizePresets();
+        savePrefs();
+      });
+    });
+    // 选择器事件
+    root.getElementById('pkClose').addEventListener('click', closePicker);
+    root.getElementById('pkCancel').addEventListener('click', closePicker);
+    ui.picker.addEventListener('click', (ev) => {
+      if (ev.target === ui.picker) closePicker();
+    });
+    ui.pkOk.addEventListener('click', () => startPickerDownload());
+    ui.pkSrc.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => loadPickerChars(b.getAttribute('data-src')));
+    });
+    ui.pkMode.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        ui.pkPick.mode = b.getAttribute('data-mode');
+        ui.pkMode.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+      });
+    });
+    root.getElementById('pkAll').addEventListener('click', () => pickerSelectAll(true));
+    root.getElementById('pkNone').addEventListener('click', () => pickerSelectAll(false));
+    root.getElementById('btnCollapse').addEventListener('click', () => {
+      ui.panel.classList.toggle('collapsed');
+      root.getElementById('btnCollapse').textContent = ui.panel.classList.contains('collapsed') ? '+' : '–';
+      savePrefs();
+    });
+    [ui.optZip, ui.optFast, ui.optDelay, ui.optPlain, ui.optZoom, ui.optOutW, ui.optOutH, ui.optTfX, ui.optTfY, ui.optTfS, ui.scopeSel].forEach((el) => el.addEventListener('change', savePrefs));
+    [ui.optOutW, ui.optOutH].forEach((el) => el.addEventListener('change', syncSizePresets));
+
+    // 拖拽
+    const hd = root.getElementById('hd');
+    let drag = null;
+    hd.addEventListener('pointerdown', (ev) => {
+      if (ev.target.closest('.mini')) return;
+      if (!host.style.left) {
+        const r = host.getBoundingClientRect();
+        host.style.left = `${r.left}px`;
+        host.style.top = `${r.top}px`;
+        host.style.right = 'auto';
+        host.style.bottom = 'auto';
+      }
+      drag = { dx: ev.clientX - host.offsetLeft, dy: ev.clientY - host.offsetTop };
+      hd.setPointerCapture(ev.pointerId);
+    });
+    hd.addEventListener('pointermove', (ev) => {
+      if (!drag) return;
+      host.style.left = `${clamp(ev.clientX - drag.dx, 0, window.innerWidth - 60)}px`;
+      host.style.top = `${clamp(ev.clientY - drag.dy, 0, window.innerHeight - 40)}px`;
+    });
+    hd.addEventListener('pointerup', () => {
+      drag = null;
+      savePrefs();
+    });
+  }
+
+  function setPreviewText(text) {
+    ui.preview.classList.add('open');
+    ui.preview.textContent = text;
+  }
+
+  async function togglePreview() {
+    if (ui.preview.classList.contains('open')) {
+      closePreview();
+      return;
+    }
+    const state = readPageState();
+    if (!state) {
+      setPreviewText('未检测到模型（请先选择角色与模型）。');
+      return;
+    }
+    if (!state.expressions.length) {
+      // 无表情模型：列出全部姿势，同样可预览和下载单帧
+      const motionKeys = state.motions ? Object.keys(state.motions) : [];
+      if (!motionKeys.length) {
+        setPreviewText('该模型没有可用动作。');
+        return;
+      }
+      ui.preview.classList.add('open');
+      renderPreview(motionKeys.map((mk) => ({ motion: mk, expr: null, via: '', score: 0 })), 0, state);
+      return;
+    }
+    ui.preview.classList.add('open');
+    ui.preview.textContent = '正在分析…';
+    matching = true;
+    try {
+      const matches = await computeSmartMatches(state, (i, n) => {
+        ui.preview.textContent = `正在智能匹配 ${i}/${n} …`;
+      });
+      renderPreview(matches, state.expressions.length, state);
+    } catch (e) {
+      ui.preview.textContent = '预览失败：' + (e && e.message);
+    } finally {
+      matching = false;
+    }
+  }
+
+  let previewActiveRow = null;
+  let previewBusy = false;
+  let previewThumbAbort = null;
+  const previewThumbUrls = [];
+
+  function closePreview() {
+    if (previewThumbAbort) { try { previewThumbAbort.abort(); } catch { /* 忽略 */ } previewThumbAbort = null; }
+    previewThumbUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* 忽略 */ } });
+    previewThumbUrls.length = 0;
+    ui.preview.classList.remove('open');
+  }
+
+  // 把某个动作×表情应用到画布上（供预览点击）
+  async function applyMatchFrame(state, motion, expr) {
+    if (run.active || matching || previewBusy) return;
+    previewBusy = true;
+    try {
+      if (motion) state.handle.internalPlayMotion(motion);
+      await applyExpression(state, expr);
+      await stabilize(state, new AbortController().signal, motion, expr);
+    } catch {
+      /* 忽略单帧预览错误 */
+    } finally {
+      previewBusy = false;
+    }
+  }
+
+  // 下载单个动作×表情的差分
+  async function downloadMatchFrame(state, motion, expr) {
+    if (run.active || matching || previewBusy) return;
+    previewBusy = true;
+    try {
+      if (motion) state.handle.internalPlayMotion(motion);
+      await applyExpression(state, expr);
+      await stabilize(state, new AbortController().signal, motion, expr);
+      const { w: outW, h: outH } = getOutputSize();
+      const blob = await captureFrame(state, outW, outH, frameZoomFor(state, outW, outH, null));
+      if (blob) downloadBlob(blob, `${sanitize(state.selectedModel)}_${shortFileName({ motion, expr })}`);
+    } catch (e) {
+      console.warn('[表情差分助手] 单帧下载失败', e);
+    } finally {
+      previewBusy = false;
+    }
+  }
+
+  function renderPreview(matches, totalExprs, state) {
+    ui.preview.textContent = '';
+    previewActiveRow = null;
+    if (previewThumbAbort) { try { previewThumbAbort.abort(); } catch { /* 忽略 */ } }
+    const usedExprs = new Set(matches.filter((m) => m.expr).map((m) => m.expr));
+    const assigned = matches.filter((m) => m.expr).length;
+    const counts = {};
+    matches.forEach((m) => {
+      if (m.expr) counts[m.expr] = (counts[m.expr] || 0) + 1;
+    });
+    const maxReuse = usedExprs.size ? Math.max(...Object.values(counts)) : 0;
+    const head = document.createElement('div');
+    head.className = 'pv-head';
+    head.textContent = totalExprs
+      ? `已匹配 ${assigned}/${matches.length} · 用到表情 ${usedExprs.size}/${totalExprs} · 最多重复 ${maxReuse} 次`
+      : `姿势 ${matches.length} 个 · 点击缩略图预览 · ⤓ 下载单帧`;
+    ui.preview.appendChild(head);
+
+    const grid = document.createElement('div');
+    grid.className = 'pv-grid';
+    ui.preview.appendChild(grid);
+
+    // 先渲染网格骨架：文件名标签立即可见，缩略图异步逐帧填充
+    const pending = [];
+    for (const m of matches) {
+      const name = shortFileName({ motion: m.motion, expr: m.expr });
+      const card = document.createElement('div');
+      card.className = 'pv-card';
+      card.title = m.via ? `匹配方式：${m.via}，分值 ${Math.round(m.score)}` : '点击在画布预览';
+      const thumb = document.createElement('div');
+      thumb.className = 'pv-thumb';
+      const ph = document.createElement('span');
+      ph.className = 'pv-ph';
+      ph.textContent = '…';
+      thumb.appendChild(ph);
+      const label = document.createElement('div');
+      label.className = 'pv-label';
+      label.textContent = name;
+      const dl = document.createElement('button');
+      dl.className = 'pv-dl';
+      dl.textContent = '⤓';
+      dl.title = '下载该差分（单帧）';
+      dl.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const st = readPageState() || state;
+        downloadMatchFrame(st, m.motion, m.expr);
+      });
+      card.appendChild(thumb);
+      card.appendChild(label);
+      card.appendChild(dl);
+      card.addEventListener('click', () => {
+        if (previewActiveRow) previewActiveRow.classList.remove('active');
+        previewActiveRow = card;
+        card.classList.add('active');
+        const st = readPageState() || state;
+        applyMatchFrame(st, m.motion, m.expr);
+      });
+      grid.appendChild(card);
+      pending.push({ m, card, thumb });
+    }
+
+    renderThumbsSequential(pending, state);
+  }
+
+  // 逐帧渲染缩略图并填入网格（串行，避免争抢模型；渲染完恢复标准待机）
+  async function renderThumbsSequential(pending, state) {
+    const ac = new AbortController();
+    previewThumbAbort = ac;
+    const signal = ac.signal;
+    let ownKa = false;
+    if (!keepAlive) {
+      try {
+        startKeepAlive(state.handle.getApp && state.handle.getApp(), () => {
+          try { return state.handle.getModels ? state.handle.getModels() : []; } catch { return []; }
+        });
+        ownKa = true;
+      } catch { /* 忽略 */ }
+    }
+    const tw = 120;
+    const th = 120;
+    try {
+      for (const p of pending) {
+        if (signal.aborted) break;
+        while (previewBusy && !signal.aborted) await workerSleep(50);
+        if (signal.aborted) break;
+        try {
+          if (p.m.motion) state.handle.internalPlayMotion(p.m.motion);
+          await applyExpression(state, p.m.expr);
+          await stabilize(state, signal, p.m.motion, p.m.expr);
+          if (signal.aborted) break;
+          const blob = await captureFrame(state, tw, th, null);
+          if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+          if (blob && !signal.aborted) {
+            const url = URL.createObjectURL(blob);
+            previewThumbUrls.push(url);
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = shortFileName({ motion: p.m.motion, expr: p.m.expr });
+            p.thumb.textContent = '';
+            p.thumb.appendChild(img);
+            p.card.classList.add('done');
+          }
+        } catch {
+          /* 单张缩略图失败则跳过，继续下一张 */
+        }
+      }
+    } finally {
+      try { if (state.handle.internalReset) state.handle.internalReset(); } catch { /* 忽略 */ }
+      if (ownKa) stopKeepAlive();
+    }
+  }
+
+  function setProgress(done, total, label) {
+    if (total > 0) {
+      ui.prog.classList.remove('indet');
+      ui.progFill.style.width = `${Math.round((done / total) * 100)}%`;
+      ui.progText.textContent = `${done}/${total} · ${label || ''}`;
+    } else {
+      // 多角色批量生成时总数无法预先知道：用滚动动画 + 已生成计数，避免 "N/0"
+      ui.prog.classList.add('indet');
+      ui.progFill.style.width = '';
+      ui.progText.textContent = `已生成 ${done} 张${label ? ' · ' + label : ''}`;
+    }
+  }
+
+  function setProgLabel(text) {
+    ui.prog.classList.add('open');
+    ui.prog.classList.remove('indet');
+    ui.progFill.style.width = '0%';
+    ui.progText.textContent = text;
+  }
+
+  function setPauseUI(paused) {
+    if (!ui.btnPause) return;
+    ui.btnPause.textContent = paused ? '继续' : '暂停';
+    ui.btnPause.classList.toggle('paused', paused);
+  }
+
+  function setRunningUI(running) {
+    ui.prog.classList.toggle('open', running || ui.prog.classList.contains('open'));
+    if (running) ui.prog.classList.add('open');
+    ui.btnSmart.disabled = running;
+    ui.scopeSel.disabled = running;
+    ui.btnScope.disabled = running;
+    ui.btnPickChars.disabled = running;
+    ui.btnPreview.disabled = running;
+    ui.btnPause.style.display = running ? '' : 'none';
+    ui.btnCancel.style.display = running ? '' : 'none';
+    if (!running) setPauseUI(false);
+    if (!running) {
+      // 保留进度文案片刻后收起
+      setTimeout(() => {
+        if (!run.active) ui.prog.classList.remove('open');
+      }, 2500);
+    }
+  }
+
+  function refreshStatus() {
+    if (!ui.status || run.active) return;
+    const busy = siteBatchRunning();
+    let state = null;
+    try {
+      state = readPageState();
+    } catch {
+      state = null;
+    }
+    if (!state) {
+      ui.status.textContent = '未检测到模型（请先选择角色与模型）';
+      ui.btnSmart.disabled = true;
+      ui.scopeSel.disabled = true;
+      ui.btnScope.disabled = true;
+      return;
+    }
+    const motionN = state.motions ? Object.keys(state.motions).length : 0;
+    const exprN = state.expressions.length;
+    ui.status.textContent = `${state.selectedModel || '未知模型'} · 动作 ${motionN} · 表情 ${exprN}${busy ? ' · 原站差分进行中' : ''}`;
+    const disabled = busy || matching || motionN === 0;
+    ui.btnSmart.disabled = disabled;
+    ui.scopeSel.disabled = disabled;
+    ui.btnScope.disabled = disabled;
+    ui.btnPickChars.disabled = busy || matching;
+    ui.btnPreview.disabled = busy || matching;
+    // 选项文本带上数量，选择范围一目了然
+    const opts = ui.scopeSel.options;
+    opts[1].textContent = exprN ? `当前动作 × 全部表情（${exprN}）` : '当前动作（无表情）';
+    opts[2].textContent = `全部动作 × 当前表情（${motionN}）`;
+    opts[3].textContent = exprN ? `全部动作 × 全部表情（${motionN * exprN}）` : `全部动作（${motionN}）`;
+  }
+
+  /* ============================ 启动 ============================ */
+
+  function init() {
+    if (document.getElementById('edp-host-marker')) return;
+    mountPanel();
+    const marker = document.createElement('div');
+    marker.id = 'edp-host-marker';
+    marker.style.display = 'none';
+    ui.host.appendChild(marker);
+    refreshStatus();
+    setInterval(refreshStatus, 800);
+  }
+
+  if (document.body) init();
+  else document.addEventListener('DOMContentLoaded', init);
+})();
