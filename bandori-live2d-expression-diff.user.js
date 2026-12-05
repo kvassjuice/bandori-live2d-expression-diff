@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.5
+// @version      3.0.6
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -841,9 +841,52 @@
   // 暂停闸门：任务边界处挂起循环，保留 zip/进度/上下文；终止信号可随时打断
   async function pauseGate(signal) {
     if (!run.paused) return;
-    ui.progText.textContent = '已暂停 · 进度已保留，点「继续」从断点恢复';
+    ui.progText.textContent = '已暂停 · 站点已恢复交互，点「继续」从断点恢复';
+    // 暂停时彻底释放对站点渲染的控制：停掉保活泵、恢复站点 ticker 与模型自更新，
+    // 否则后台泵会持续占满主线程，导致站点下拉能展开但点选无响应。
+    try {
+      if (keepAlive) stopKeepAlive();
+    } catch {
+      /* 忽略 */
+    }
+    let pausedModel = null;
+    try {
+      pausedModel = (readPageState() || {}).selectedModel || null;
+    } catch {
+      pausedModel = null;
+    }
     while (run.paused && !signal.aborted) await workerSleep(200);
     if (signal.aborted) throw new Error('Cancelled');
+    // 暂停期间用户可能手动换装：模型变了就终止本批，避免后续帧串到别的模型
+    try {
+      const nowModel = (readPageState() || {}).selectedModel || null;
+      if (pausedModel && nowModel && nowModel !== pausedModel) {
+        logWarn(`暂停期间模型已切换（${pausedModel} → ${nowModel}），已终止本批任务以防串图`);
+        throw new Error('Cancelled');
+      }
+    } catch (e) {
+      if (e && e.message === 'Cancelled') throw e;
+      /* 读取失败则忽略 */
+    }
+    // 继续：重新接管渲染（快速模式依赖保活泵）
+    restartKeepAliveFromPage();
+  }
+
+  // 从页面当前模型重新挂载保活泵（暂停恢复后使用）
+  function restartKeepAliveFromPage() {
+    try {
+      const st = readPageState();
+      if (!st || !st.handle) return;
+      startKeepAlive(st.handle.getApp && st.handle.getApp(), () => {
+        try {
+          return st.handle.getModels ? st.handle.getModels() : [];
+        } catch {
+          return [];
+        }
+      });
+    } catch {
+      /* 忽略 */
+    }
   }
 
   // 读取自定义输出尺寸（宽×高），默认 250×250
@@ -2769,7 +2812,7 @@
       if (!run.active) return;
       run.paused = !run.paused;
       setPauseUI(run.paused);
-      if (run.paused) ui.progText.textContent = '已暂停 · 进度已保留，点「继续」从断点恢复';
+      if (run.paused) ui.progText.textContent = '已暂停 · 站点已恢复交互，点「继续」从断点恢复';
     });
     ui.btnPreview.addEventListener('click', togglePreview);
     ui.btnPickChars.addEventListener('click', openPicker);
