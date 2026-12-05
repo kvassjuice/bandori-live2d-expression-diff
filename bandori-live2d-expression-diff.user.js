@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.3
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色_服装 分文件夹）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.0.5
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -1313,8 +1313,17 @@
         last = now;
         return;
       }
-      if (now - last < 16) return;
-      const dt = now - last;
+      const rawGap = now - last;
+      // 系统睡眠/页面被冻结后，时间会突然跳变；此时不推进动画，只重建计时基准，
+      // 防止模型一次性跳进几秒导致动作错位。
+      if (rawGap > 2000) {
+        last = now;
+        lastRender = now;
+        logInfo(`检测到页面挂起 ${Math.round(rawGap)}ms，已重置动画时钟`);
+        return;
+      }
+      if (rawGap < 16) return;
+      const dt = rawGap;
       last = now;
       syncModels(now);
       for (const d of driven) {
@@ -1420,6 +1429,10 @@
       /* 忽略 */
     }
     keepAlive = parts;
+    keepAlive.resync = () => {
+      last = performance.now();
+      lastRender = 0;
+    };
   }
 
   function stopKeepAlive() {
@@ -1483,6 +1496,65 @@
     }
   }
 
+  /* ===================== 系统睡眠 / 挂起兼容 ===================== */
+  /* 说明：浏览器沙箱无法阻止操作系统进入睡眠(S3)，也无法在整机挂起时执行代码。
+     这里用 Screen Wake Lock 尽量阻止"息屏/空闲挂起"，并在页面恢复可见时重建动画
+     时钟、重新申请唤醒锁，保证唤醒后批量流程能接着跑，不产生重复截图。 */
+  let wakeLock = null;
+
+  async function ensureWakeLock() {
+    if (!run.active) return;
+    try {
+      if (wakeLock && !wakeLock.released) return;
+      if (!navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+        logInfo('当前浏览器不支持 Screen Wake Lock，跳过'); 
+        return;
+      }
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => {
+        wakeLock = null;
+        // 系统或浏览器释放后，如果任务仍在进行则尝试重新申请
+        if (run.active) setTimeout(() => ensureWakeLock(), 1500);
+      });
+      logInfo('已申请屏幕唤醒锁（尽量避免系统息屏/空闲挂起）');
+    } catch (e) {
+      logWarn('申请屏幕唤醒锁失败（不影响继续运行）：', e && e.message ? e.message : e);
+    }
+  }
+
+  async function releaseWakeLock() {
+    try {
+      if (wakeLock) {
+        await wakeLock.release();
+        wakeLock = null;
+      }
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  function resumeAfterSuspend(tag) {
+    if (!keepAlive && !run.active) return; // 空闲时切标签页不刷屏
+    if (keepAlive && typeof keepAlive.resync === 'function') keepAlive.resync();
+    try {
+      forceRender(keepAlive && keepAlive.app);
+    } catch {
+      /* 忽略 */
+    }
+    ensureWakeLock();
+    logInfo(`页面已恢复（${tag}），动画时钟已重建`);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') resumeAfterSuspend('visibilitychange');
+  });
+  window.addEventListener('pageshow', () => resumeAfterSuspend('pageshow'));
+  window.addEventListener('resume', () => resumeAfterSuspend('resume'));
+  document.addEventListener('resume', () => resumeAfterSuspend('document-resume'));
+  document.addEventListener('freeze', () => {
+    if (run.active) logInfo('页面被系统冻结，等待恢复后继续');
+  });
+
   // 全组合任务：标准待机 + 每个动作（可选默认表情）× 每个表情；无表情模型退化为逐姿势截图
   function buildFullTasks(state) {
     const tasks = [{ motion: null, expr: null }];
@@ -1529,6 +1601,7 @@
     setPauseUI(false);
     run.ac = new AbortController();
     const signal = run.ac.signal;
+    ensureWakeLock();
     const zipOk = ui.optZip.checked && typeof window.JSZip !== 'undefined';
     const { w: outW, h: outH } = getOutputSize();
 
@@ -1592,21 +1665,34 @@
         if (siteBatchRunning()) throw new Error('Cancelled');
         setProgress(done, tasks.length, taskLabel(task));
 
-        if (task.motion) state.handle.internalPlayMotion(task.motion);
-        await applyExpression(state, task.expr);
-        await stabilize(state, signal, task.motion, task.expr);
-        if (signal.aborted) throw new Error('Cancelled');
-
-        // 逐帧构图：按当前画面的头部宽度归一化，消除动作自带缩放/位移
-        const z = frameZoomFor(state, outW, outH, zoom);
-        const blob = await captureFrame(state, outW, outH, z);
-        if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+        // 睡眠/挂起恢复：若单帧耗时异常（>60s），说明中途被系统挂起，
+        // 丢弃该帧重做一次，避免截到过期或半成品画面。
+        let blob = null;
+        let short = null;
+        for (let attempt = 0; attempt < 2 && !blob; attempt++) {
+          const t0 = Date.now();
+          if (task.motion) state.handle.internalPlayMotion(task.motion);
+          await applyExpression(state, task.expr);
+          await stabilize(state, signal, task.motion, task.expr);
+          if (signal.aborted) throw new Error('Cancelled');
+          // 逐帧构图：按当前画面的头部宽度归一化，消除动作自带缩放/位移
+          const z = frameZoomFor(state, outW, outH, zoom);
+          blob = await captureFrame(state, outW, outH, z);
+          if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+          if (blob && Date.now() - t0 > 60000) {
+            logWarn(`「${taskLabel(task)}」单帧耗时 ${Math.round((Date.now() - t0) / 1000)}s，疑似睡眠中断，重做该帧`);
+            blob = null;
+          }
+          if (!blob) await workerSleep(400);
+        }
         if (blob) {
-          // 保证文件名唯一，避免同名条目在 ZIP 中互相覆盖
-          let short = shortFileName(task);
-          const stem = short.replace(/\.png$/i, '');
-          for (let n = 2; usedNames.has(short); n++) short = `${stem}_${n}.png`;
-          usedNames.add(short);
+          // 文件名只分配一次，重做不会产生 _2 之类的重复条目
+          if (!short) {
+            short = shortFileName(task);
+            const stem = short.replace(/\.png$/i, '');
+            for (let n = 2; usedNames.has(short); n++) short = `${stem}_${n}.png`;
+            usedNames.add(short);
+          }
           if (zip) zip.file(`${base}/${short}`, blob);
           else loose.push({ name: `${base}_${short}`, blob });
         }
@@ -1643,6 +1729,7 @@
     } finally {
       clearInterval(progTimer);
       stopKeepAlive();
+      releaseWakeLock();
       try {
         state.handle.internalReset && state.handle.internalReset();
       } catch {
@@ -2126,6 +2213,7 @@
     setPauseUI(false);
     run.ac = new AbortController();
     const signal = run.ac.signal;
+    ensureWakeLock();
     setRunningUI(true);
     setSiteBatchButtonDisabled(true);
     const progTimer = setInterval(() => setSiteBatchButtonDisabled(true), 500);
@@ -2138,6 +2226,21 @@
       if (!charTrigger || !costTrigger) throw Error('未找到角色/服装下拉框');
       const failed = [];
       const usedNames = new Set();
+      // 角色 / 服装 两级目录：每个角色一个一级文件夹，每套服装一个子文件夹
+      const charFolderMap = new Map(); // 角色名 -> 一级目录名
+      const usedCharFolders = new Set();
+      const usedCostumeFolders = new Set();
+      const charFolderFor = (name) => {
+        if (charFolderMap.has(name)) return charFolderMap.get(name);
+        const base = sanitize(name) || 'unknown';
+        let f = base;
+        for (let n = 2; usedCharFolders.has(f); n++) f = `${base}_${n}`;
+        if (f !== base) logWarn(`角色目录重名，已改用「${f}」（原「${base}」）`);
+        usedCharFolders.add(f);
+        charFolderMap.set(name, f);
+        return f;
+      };
+      let costumeAdded = 0; // 已写入 ZIP 的图片总数（用于归类校验）
 
       for (const c of charSelections) {
         await pauseGate(signal);
@@ -2196,27 +2299,53 @@
                 const matches = await computeSmartMatches(state, () => {});
                 for (const m of matches) tasks.push({ motion: m.motion, expr: m.expr });
               }
-              const folder = `${sanitize(c.name.split(' ')[0])}_${sanitize(cname)}`;
+              // 一级：角色文件夹；二级：服装文件夹；图片放在服装文件夹内
+              const charFolder = charFolderFor(c.name);
+              const costumeBase = sanitize(cname) || 'costume';
+              let costumeFolder = costumeBase;
+              for (let n = 2; usedCostumeFolders.has(`${charFolder}/${costumeFolder}`); n++) {
+                costumeFolder = `${costumeBase}_${n}`;
+              }
+              usedCostumeFolders.add(`${charFolder}/${costumeFolder}`);
+              const folder = `${charFolder}/${costumeFolder}`;
+              let costumeFiles = 0;
               for (const task of tasks) {
                 await pauseGate(signal);
                 if (siteBatchRunning()) throw Error('Cancelled');
-                if (task.motion) state.handle.internalPlayMotion(task.motion);
-                await applyExpression(state, task.expr);
-                await stabilize(state, signal, task.motion, task.expr);
-                if (signal.aborted) throw Error('Cancelled');
-                const z = frameZoomFor(state, outW, outH, zoom);
-                const blob = await captureFrame(state, outW, outH, z);
-                if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+                // 睡眠/挂起恢复：异常耗时的帧丢弃重做一次
+                let blob = null;
+                let short = null;
+                for (let attempt = 0; attempt < 2 && !blob; attempt++) {
+                  const t0 = Date.now();
+                  if (task.motion) state.handle.internalPlayMotion(task.motion);
+                  await applyExpression(state, task.expr);
+                  await stabilize(state, signal, task.motion, task.expr);
+                  if (signal.aborted) throw Error('Cancelled');
+                  const z = frameZoomFor(state, outW, outH, zoom);
+                  blob = await captureFrame(state, outW, outH, z);
+                  if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+                  if (blob && Date.now() - t0 > 60000) {
+                    logWarn(`「${cname} / ${taskLabel(task)}」单帧耗时 ${Math.round((Date.now() - t0) / 1000)}s，疑似睡眠中断，重做该帧`);
+                    blob = null;
+                  }
+                  if (!blob) await workerSleep(400);
+                }
                 if (blob) {
-                  // 同文件夹内同名条目会互相覆盖，这里自动追加序号
-                  let short = shortFileName(task);
-                  const stem = short.replace(/\.png$/i, '');
-                  for (let n = 2; usedNames.has(`${folder}/${short}`); n++) short = `${stem}_${n}.png`;
-                  usedNames.add(`${folder}/${short}`);
+                  // 文件名只分配一次，重做不会产生重复条目
+                  if (!short) {
+                    short = shortFileName(task);
+                    const stem = short.replace(/\.png$/i, '');
+                    for (let n = 2; usedNames.has(`${folder}/${short}`); n++) short = `${stem}_${n}.png`;
+                    usedNames.add(`${folder}/${short}`);
+                  }
                   zip.file(`${folder}/${short}`, blob);
+                  costumeFiles += 1;
+                  costumeAdded += 1;
                 }
                 setProgress(++done, 0, folder);
               }
+              logInfo(`角色「${c.name}」/ 服装「${cname}」：${costumeFiles} 张`);
+              if (!costumeFiles) logWarn(`服装「${cname}」未生成任何图片`);
             } catch (e) {
               if (e && e.message === 'Cancelled') throw e;
               failed.push(`${cname}：${e.message || e}`);
@@ -2229,6 +2358,11 @@
           logWarn(`角色「${c.name}」处理失败：${e && e.message ? e.message : e}`);
         }
       }
+
+      // 归类校验：对比写入计数与 ZIP 实际文件数，可发现覆盖/遗漏
+      const zipImageCount = Object.keys(zip.files).filter((k) => !zip.files[k].dir).length;
+      logInfo(`归类校验：角色 ${charFolderMap.size} 个，服装 ${usedCostumeFolders.size} 套，ZIP 图片 ${zipImageCount} 张，采集 ${costumeAdded} 张`);
+      if (zipImageCount !== costumeAdded) logWarn('ZIP 图片数与采集计数不一致，可能存在重复覆盖或遗漏');
 
       setProgress(done, 0, '正在打包 ZIP …');
       const out = await zip.generateAsync({ type: 'blob' });
@@ -2255,6 +2389,7 @@
     } finally {
       clearInterval(progTimer);
       stopKeepAlive();
+      releaseWakeLock();
       try { readPageState()?.handle?.internalReset?.(); } catch { /* 忽略 */ }
       run.active = false;
       run.paused = false;
