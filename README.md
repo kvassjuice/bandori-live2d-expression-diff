@@ -2,6 +2,8 @@
 
 为 [live2d.haneoka.org](https://live2d.haneoka.org/) 增加动作 × 表情批量匹配与导出能力的用户脚本。
 
+当前版本：**3.0.0**
+
 ## 安装
 
 - Greasy Fork：https://greasyfork.org/zh-CN/scripts/609232
