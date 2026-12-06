@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.6.0
+// @version      3.7.0
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像按肩线/半身按头部比例/全身完整保留/自定义按头顶到脚底比例截取（顶部留白0.3%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -687,7 +687,7 @@
   // 头像按肩线截取（头宽约占画面 70%），全身完整保留；自定义按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.003;
   const HEAD_TARGET = 0.5;
-  const AVATAR_SHOULDER = 1.55; // 头像模式截到肩线：约 1.55 倍头宽
+  const AVATAR_SHOULDER = 1.15; // 头像模式截到肩线：约 1.15 倍头宽（头宽约占画面 70%）
   const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   let composePreviewTimer = null;
@@ -723,27 +723,10 @@
     return { left: sil.left, right: sil.right };
   }
 
-  // 头像模式的截取底线：优先识别颈部后重新变宽的肩线，识别失败时按头宽估算
+  // 头像模式的截取底线：按头宽估算肩线位置（头顶向下约 1.45 倍头宽），
+  // 固定倍数可避免不同角色肩线识别偏差导致取景忽大忽小。
   function avatarCropBottom(sil) {
-    const fallback = Math.min(sil.bottom, sil.top + sil.headW * AVATAR_SHOULDER);
-    const sp = sil.sample;
-    if (!sp || !sp.sampleHeadW) return fallback;
-    const { rowL, rowR, ky, maxY, sampleHeadW, headBandEnd } = sp;
-    const limit = Math.min(maxY, Math.round(headBandEnd + sampleHeadW * 0.9));
-    let neck = -1;
-    let minW = Infinity;
-    for (let y = headBandEnd + 1; y <= limit; y++) {
-      if (rowR[y] < 0 || rowL[y] >= sp.sw) continue;
-      const wRow = rowR[y] - rowL[y] + 1;
-      if (wRow < minW) {
-        minW = wRow;
-        neck = y;
-      }
-      if (neck > 0 && wRow > sampleHeadW * 0.85) {
-        return Math.min(sil.bottom, (y + 1) * ky);
-      }
-    }
-    return fallback;
+    return clamp(sil.top + sil.headW * AVATAR_SHOULDER, sil.top + 1, sil.bottom);
   }
 
   // 头像 / 全身 / 自定义比例共用：头像按肩线截取，全身完整保留，
@@ -753,20 +736,24 @@
     const top = sil.top;
     const fullH = Math.max(1, sil.bottom - top);
     if (mode === 'full') {
-      // 100%：完整轮廓等比装入画布，横向居中，绝不裁切人物
+      // 全身：整幅画面等比装入输出，保留站点原始留白，绝不裁切人物
+      if (vw > 0 && vh > 0) {
+        const s = clamp(Math.min(W / vw, H / vh), 0.02, 32);
+        return { s, srcX: 0, srcY: 0, srcW: vw, srcH: vh, whole: true };
+      }
       const b = cropWindowBounds(sil, top, sil.bottom);
       const cropW = Math.max(1, b.right - b.left);
       const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / fullH), 0.02, 32);
-      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: fullH, cropCx: (b.left + b.right) / 2 };
+      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: fullH };
     }
     if (mode === 'avatar') {
       // 头像：截到肩线，按截取窗口内实际轮廓宽度等比放入画布
-      const bottom = clamp(avatarCropBottom(sil), top + 1, sil.bottom);
+      const bottom = avatarCropBottom(sil);
       const cropH = bottom - top;
       const b = cropWindowBounds(sil, top, bottom);
       const cropW = Math.max(1, b.right - b.left);
       const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / cropH), 0.02, 32);
-      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: cropH, cropCx: (b.left + b.right) / 2 };
+      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: cropH };
     }
     const r = clamp(Number(ratio) / 100, 0, 1);
     let cropH = Math.max(1, fullH * r);
@@ -789,7 +776,7 @@
       if (srcX < 0) srcX = 0;
       if (srcX + srcW > vw) srcX = Math.max(0, vw - srcW);
     }
-    return { s, srcX, srcY: top, srcW, srcH: cropH, cropCx: srcX + srcW / 2 };
+    return { s, srcX, srcY: top, srcW, srcH: cropH };
   }
 
   // 统一生成一帧的绘制参数；autoZoom 关闭时退化为整幅适配
@@ -834,8 +821,10 @@
     const s = layout.s * tf.sc;
     const dw = layout.srcW * s;
     const dh = layout.srcH * s;
-    const dx = W / 2 - s * layout.cropCx + tf.dx;
-    const dy = H * TOP_MARGIN + tf.dy;
+    // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
+    const dx = (W - dw) / 2 + tf.dx;
+    // 全身像按整幅画面居中放置，其余模式贴顶（留白 0.3%）
+    const dy = (layout.whole ? (H - dh) / 2 : H * TOP_MARGIN) + tf.dy;
     return { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx, dy, dw, dh };
   }
 
@@ -1226,7 +1215,8 @@
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
-    const max = 140;
+    // 矮屏（如 768/720 高度）自动缩小预览，保证主面板内容不被挤出可视区
+    const max = window.innerHeight < 820 ? 92 : 120;
     const scale = Math.min(max / Math.max(1, w), max / Math.max(1, h));
     const cw = Math.max(80, Math.round(w * scale));
     const ch = Math.max(80, Math.round(h * scale));
@@ -3802,7 +3792,8 @@
           --edp-shadow: 0 14px 38px rgba(0,0,0,.5), 0 2px 8px rgba(0,0,0,.3);
         }
         * { box-sizing: border-box; font-family: 'M PLUS Rounded 1c', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; }
-        .panel { width: min(300px, calc(100vw - 32px)); border-radius: 16px; background: var(--edp-bg); color: var(--edp-text);
+        .panel { width: min(300px, calc(100vw - 32px)); max-height: calc(100vh - 32px); display:flex; flex-direction:column;
+          border-radius: 16px; background: var(--edp-bg); color: var(--edp-text);
           border:1px solid var(--edp-line); box-shadow: var(--edp-shadow); overflow:hidden; backdrop-filter: blur(10px); }
         .hd { display:flex; align-items:center; gap:8px; padding:11px 12px; cursor:move; user-select:none;
           background: var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
@@ -3813,11 +3804,13 @@
           cursor:pointer; font-size:13px; line-height:1; transition:background .15s ease; }
         .mini:hover { background:var(--edp-accent-soft); }
         .mini.wide { width:auto; padding:0 8px; font-size:10px; font-weight:700; }
-        .bd { padding:12px; display:flex; flex-direction:column; gap:10px; }
+        .bd { padding:12px; display:flex; flex-direction:column; gap:7px; min-height:0; overflow-y:auto; overflow-x:hidden; }
         .collapsed .bd { display:none; }
+        .bd::-webkit-scrollbar { width:6px; }
+        .bd::-webkit-scrollbar-thumb { background:var(--edp-accent-line); border-radius:999px; }
         .status { font-size:11px; line-height:1.5; color:var(--edp-muted); background:var(--edp-soft); border:1px solid var(--edp-line);
           border-radius:10px; padding:7px 9px; word-break:break-all; }
-        .opts { display:flex; flex-direction:column; gap:8px; font-size:12px; color:var(--edp-text); }
+        .opts { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--edp-text); }
         .opts label { display:flex; align-items:center; gap:8px; min-height:28px; cursor:pointer; }
         .opts input[type=checkbox] { width:15px; height:15px; margin:0; flex:none; accent-color: var(--edp-accent); cursor:pointer; }
         .field-row { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; color:var(--edp-muted); }
@@ -3843,8 +3836,8 @@
         .num::-webkit-outer-spin-button, .num::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
         .num { appearance:textfield; -moz-appearance:textfield; }
         .num:focus { outline:none; border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
-        .compose-panel { display:flex; flex-direction:column; gap:8px; border:1px solid var(--edp-line); border-radius:11px;
-          padding:9px; background:var(--edp-soft); }
+        .compose-panel { display:flex; flex-direction:column; gap:6px; border:1px solid var(--edp-line); border-radius:11px;
+          padding:8px; background:var(--edp-soft); }
         .compose-panel.dim { opacity:.65; }
         .compose-modes { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:5px; }
         .compose-modes button { width:100%; height:28px; border:1px solid var(--edp-accent-line); background:var(--edp-card);
@@ -3858,11 +3851,11 @@
         .compose-mirror { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; font-size:11px; color:var(--edp-text); }
         .compose-mirror label { display:flex; align-items:center; gap:5px; cursor:pointer; }
         .compose-mirror input { width:14px; height:14px; margin:0; flex:none; accent-color:var(--edp-accent); cursor:pointer; }
-        .compose-preview { display:flex; justify-content:center; align-items:center; width:100%; min-height:80px; padding:6px;
+        .compose-preview { display:flex; justify-content:center; align-items:center; width:100%; min-height:72px; padding:4px;
           border:1px dashed var(--edp-line); border-radius:9px;
           background: repeating-conic-gradient(rgba(127,127,127,.12) 0% 25%, transparent 0% 50%) 50% / 12px 12px; }
-        .compose-preview canvas { display:block; max-width:100%; max-height:140px; border-radius:6px; }
-        .act { border:none; border-radius:999px; height:40px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
+        .compose-preview canvas { display:block; max-width:100%; max-height:120px; border-radius:6px; }
+        .act { border:none; border-radius:999px; height:38px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
           transition: transform .12s ease, box-shadow .12s ease; }
         .act:active { transform: scale(.975); }
         .act:disabled { opacity:.45; cursor:not-allowed; }
@@ -3870,11 +3863,11 @@
         .primary:hover:not(:disabled) { box-shadow:0 9px 22px rgba(229,0,79,.4); }
         .secondary { background:transparent; color:var(--edp-accent); border:1.5px dashed var(--edp-accent-line); }
         .secondary:hover:not(:disabled) { background:var(--edp-accent-soft); }
-        .ghost { background:var(--edp-card); color:var(--edp-muted); border:1px solid var(--edp-line); border-radius:12px; height:34px;
+        .ghost { background:var(--edp-card); color:var(--edp-muted); border:1px solid var(--edp-line); border-radius:12px; height:32px;
           font-size:12px; font-weight:600; }
         .ghost:hover:not(:disabled) { color:var(--edp-accent); border-color:var(--edp-accent-line); background:var(--edp-accent-soft); }
         .scope-row { display:flex; gap:8px; align-items:stretch; }
-        .sel { flex:1; min-width:0; height:34px; border:1px solid var(--edp-accent-line); border-radius:10px;
+        .sel { flex:1; min-width:0; height:32px; border:1px solid var(--edp-accent-line); border-radius:10px;
           background:var(--edp-card); color:var(--edp-text); font-size:12px; padding:0 8px; cursor:pointer; outline:none; }
         .sel:focus { border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
         .scope-row .act { flex:none; width:64px; }
@@ -3883,9 +3876,19 @@
         .btn-row .act { flex:1; }
         .warn { background:rgba(217,119,6,.12); color:#d97706; font-size:12px; height:32px; border-radius:10px; }
         .warn.paused { background:rgba(22,163,74,.14); color:#16a34a; }
-        .preview { display:none; max-height:420px; overflow:auto; border:1px solid var(--edp-line); border-radius:12px;
-          padding:10px; font-size:11px; color:var(--edp-muted); background:var(--edp-card); }
-        .preview.open { display:block; }
+        .preview-layer { position:fixed; left:16px; top:16px; bottom:16px; width:min(420px, calc(100vw - 32px));
+          display:none; z-index:2147483001; }
+        .preview-layer.open { display:block; }
+        .preview-layer.right { left:auto; right:16px; }
+        .pv-card { width:100%; height:100%; display:flex; flex-direction:column; background:var(--edp-bg);
+          border:1px solid var(--edp-line); border-radius:16px; box-shadow:var(--edp-shadow);
+          overflow:hidden; color:var(--edp-text); }
+        .pv-hd { display:flex; align-items:center; gap:8px; padding:11px 14px; font-weight:700; color:var(--edp-accent);
+          font-size:13px; background:var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
+        .preview { flex:1; min-height:0; overflow:auto; padding:10px; font-size:11px; color:var(--edp-muted); background:var(--edp-card); }
+        @media (max-width: 760px) {
+          .preview-layer, .preview-layer.right { left:8px; right:8px; width:auto; }
+        }
         .pv-head { font-weight:700; color:var(--edp-accent); margin-bottom:8px; font-size:11px; }
         .pv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(96px, 1fr)); gap:8px; }
         .pv-card { position:relative; display:flex; flex-direction:column; background:#f7efe4; border:1px solid rgba(0,0,0,.08);
@@ -4051,7 +4054,7 @@
               <label><input type="checkbox" id="mirrorH"> 水平左右镜像</label>
               <label><input type="checkbox" id="mirrorV"> 垂直上下镜像</label>
             </div>
-            <div class="compose-preview"><canvas id="composeCanvas" width="140" height="140"></canvas></div>
+            <div class="compose-preview"><canvas id="composeCanvas" width="120" height="120"></canvas></div>
           </div>
           <button class="act primary" id="btnSmart">智能匹配并生成</button>
           <button class="act secondary" id="btnPickChars">选择角色 / 服装</button>
@@ -4065,7 +4068,6 @@
             <button class="act ghost" id="btnScope">下载</button>
           </div>
           <button class="act ghost" id="btnPreview">预览匹配效果</button>
-          <div class="preview" id="preview"></div>
           <div class="prog" id="prog">
             <div class="bar"><div class="fill" id="progFill"></div></div>
             <div class="ptext" id="progText"></div>
@@ -4123,6 +4125,14 @@
             <button class="pk-ok" id="pkOk">开始下载</button>
           </div>
         </div>
+      </div>
+      <div class="preview-layer" id="previewLayer">
+        <div class="pv-card">
+          <div class="pv-hd">预览匹配效果<span class="sp"></span>
+            <button class="mini" id="pvClose" title="关闭">×</button>
+          </div>
+          <div class="preview" id="preview"></div>
+        </div>
       </div>`;
     document.body.appendChild(host);
 
@@ -4146,6 +4156,7 @@
       if (ev.isTrusted && ev.key === 'Escape' && ui.picker.classList.contains('open')) closePicker();
     });
     ui.preview = root.getElementById('preview');
+    ui.previewLayer = root.getElementById('previewLayer');
     ui.prog = root.getElementById('prog');
     ui.progFill = root.getElementById('progFill');
     ui.progText = root.getElementById('progText');
@@ -4259,6 +4270,8 @@
     ui.btnPreview.addEventListener('click', () => {
       togglePreview().catch((e) => setPreviewError('预览失败：' + (e && e.message ? e.message : e)));
     });
+    // 预览浮层：关闭按钮
+    root.getElementById('pvClose').addEventListener('click', () => closePreview());
     ui.btnPickChars.addEventListener('click', () => {
       openPicker().catch((e) => logWarn('打开选择器异常：' + (e && e.message ? e.message : e)));
     });
@@ -4433,6 +4446,11 @@
       else if (autoRetryActive) logInfo('自动重试将在当前模型处理完成后停止');
     });
 
+    // 窗口尺寸变化：重算构图预览尺寸，保证面板内容始终完整可见
+    window.addEventListener('resize', () => {
+      syncComposePreviewSize();
+      scheduleComposePreview();
+    });
     // 拖拽
     const hd = root.getElementById('hd');
     let drag = null;
@@ -4459,9 +4477,22 @@
     });
   }
 
-  // 预览失败提示 + 相邻重试按钮
+  // 预览浮层固定在主面板的另一侧，避免与主面板重叠
+  function positionPreviewLayer() {
+    if (!ui.previewLayer || !ui.host) return;
+    let rect = null;
+    try {
+      rect = ui.host.getBoundingClientRect();
+    } catch {
+      rect = null;
+    }
+    const onLeft = !!rect && rect.left < window.innerWidth / 2;
+    ui.previewLayer.classList.toggle('right', onLeft);
+  }
+
+  // 预览失败提示 + 相邻重试按钮（预览结果在独立浮层中展示，不占用主面板高度）
   function setPreviewError(text) {
-    ui.preview.classList.add('open');
+    if (ui.previewLayer) ui.previewLayer.classList.add('open');
     ui.preview.textContent = '';
     const box = document.createElement('div');
     box.className = 'pv-error';
@@ -4481,9 +4512,13 @@
   }
 
   async function togglePreview() {
-    if (ui.preview.classList.contains('open')) {
+    if (ui.previewLayer && ui.previewLayer.classList.contains('open')) {
       closePreview();
       return;
+    }
+    if (ui.previewLayer) {
+      positionPreviewLayer();
+      ui.previewLayer.classList.add('open');
     }
     const state = readPageState();
     if (!state) {
@@ -4498,11 +4533,9 @@
         setPreviewError('该模型没有可用动作。');
         return;
       }
-      ui.preview.classList.add('open');
       renderPreview(motionKeys.map((mk) => ({ motion: mk, expr: null, via: '', score: 0 })), 0, state);
       return;
     }
-    ui.preview.classList.add('open');
     ui.preview.textContent = '正在分析…';
     matching = true;
     try {
@@ -4528,7 +4561,8 @@
     if (previewThumbAbort) { try { previewThumbAbort.abort(); } catch { /* 忽略 */ } previewThumbAbort = null; }
     previewThumbUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* 忽略 */ } });
     previewThumbUrls.length = 0;
-    ui.preview.classList.remove('open');
+    if (ui.previewLayer) ui.previewLayer.classList.remove('open');
+    ui.preview.textContent = '';
   }
 
   // 把某个动作×表情应用到画布上（供预览点击）
@@ -5218,7 +5252,7 @@
     }
     // 模型已就绪：清掉加载期间误报的「未检测到模型」失败提示 / 预览错误
     if (failureState && /未检测到.*模型|未加载.*模型/.test(failureState.message)) clearFailure();
-    if (!previewAutoRetry && ui.preview && ui.preview.classList.contains('open') && /未检测到模型|模型已加载/.test(ui.preview.textContent)) {
+    if (!previewAutoRetry && ui.previewLayer && ui.previewLayer.classList.contains('open') && /未检测到模型|模型已加载/.test(ui.preview.textContent)) {
       previewAutoRetry = true;
       closePreview();
       togglePreview()
