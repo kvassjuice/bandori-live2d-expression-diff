@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.7.0
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像按肩线/半身按头部比例/全身完整保留/自定义按头顶到脚底比例截取（顶部留白0.3%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.7.1
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -683,26 +683,19 @@
     };
   }
 
-  // 固定构图沿用参考图取景：半身按头部比例（头宽约占画面 50%，铺满高度），
-  // 头像按肩线截取（头宽约占画面 70%），全身完整保留；自定义按头顶→脚底的身高比例截取。
-  const TOP_MARGIN = 0.003;
-  const HEAD_TARGET = 0.5;
-  const AVATAR_SHOULDER = 1.15; // 头像模式截到肩线：约 1.15 倍头宽（头宽约占画面 70%）
+  // 固定构图按参考图取景比例严格执行：
+  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截到胸口/肩线（画面高约 1.44 倍头宽）；
+  // 半身：头宽约占画面 53.6%，头顶留白 0.8%，截到腰胯；
+  // 全身：头顶到脚底约占画面高度 97%，上下留白按参考图等比，身体水平居中。
+  // 自定义仍按头顶→脚底的身高比例截取。
+  const TOP_MARGIN = 0.005;
+  const HALF_TOP_MARGIN = 0.008;
+  const HEAD_TARGET = 0.536;
+  const AVATAR_HEAD_TARGET = 0.695;
+  const FULL_FILL = 0.97;
   const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   let composePreviewTimer = null;
-
-  function headZoomFromHead(sil, sizeW, sizeH) {
-    if (!sil || !sil.headW) return null;
-    const w = Number(sizeW) || 200;
-    const h = Number(sizeH) || w;
-    const base = Math.min(w, h);
-    const sHead = clamp((base * HEAD_TARGET) / sil.headW, 0.02, 32);
-    const silH = sil.bottom - sil.top;
-    const sFill = silH > 0 ? (h * (1 - TOP_MARGIN)) / silH : 0;
-    const s = clamp(Math.max(sHead, sFill), 0.02, 32);
-    return { s, cx: sil.headCx, top: sil.top, bottom: sil.bottom };
-  }
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
   function cropWindowBounds(sil, topY, bottomY) {
@@ -723,38 +716,11 @@
     return { left: sil.left, right: sil.right };
   }
 
-  // 头像模式的截取底线：按头宽估算肩线位置（头顶向下约 1.45 倍头宽），
-  // 固定倍数可避免不同角色肩线识别偏差导致取景忽大忽小。
-  function avatarCropBottom(sil) {
-    return clamp(sil.top + sil.headW * AVATAR_SHOULDER, sil.top + 1, sil.bottom);
-  }
-
-  // 头像 / 全身 / 自定义比例共用：头像按肩线截取，全身完整保留，
-  // 自定义按"头顶 → 脚底"的指定比例截取，并铺满输出画面。
-  function cropComposeLayout(sil, W, H, mode, ratio, vw, vh) {
+  // 自定义比例：按"头顶 → 脚底"的身高比例截取，并铺满输出画面。
+  function cropComposeLayout(sil, W, H, ratio, vw, vh) {
     if (!sil || !(sil.h > 0)) return null;
     const top = sil.top;
     const fullH = Math.max(1, sil.bottom - top);
-    if (mode === 'full') {
-      // 全身：整幅画面等比装入输出，保留站点原始留白，绝不裁切人物
-      if (vw > 0 && vh > 0) {
-        const s = clamp(Math.min(W / vw, H / vh), 0.02, 32);
-        return { s, srcX: 0, srcY: 0, srcW: vw, srcH: vh, whole: true };
-      }
-      const b = cropWindowBounds(sil, top, sil.bottom);
-      const cropW = Math.max(1, b.right - b.left);
-      const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / fullH), 0.02, 32);
-      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: fullH };
-    }
-    if (mode === 'avatar') {
-      // 头像：截到肩线，按截取窗口内实际轮廓宽度等比放入画布
-      const bottom = avatarCropBottom(sil);
-      const cropH = bottom - top;
-      const b = cropWindowBounds(sil, top, bottom);
-      const cropW = Math.max(1, b.right - b.left);
-      const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / cropH), 0.02, 32);
-      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: cropH };
-    }
     const r = clamp(Number(ratio) / 100, 0, 1);
     let cropH = Math.max(1, fullH * r);
     // 先按身高比例确定截取高度，再由输出宽高比反推截取宽度并铺满画面
@@ -779,6 +745,31 @@
     return { s, srcX, srcY: top, srcW, srcH: cropH };
   }
 
+  // 头像 / 半身：按头宽比例取景，头顶贴顶部留白，头部水平居中。
+  // 直接按"头宽占画面多少"反推缩放，取景窗口高度自然等于画面高度，
+  // 这样头像会截到胸口、半身会截到腰胯，与参考图一致。
+  function frameFromHead(vw, vh, sil, W, H, headFrac, topFrac, tf) {
+    if (!sil || !sil.headW) return null;
+    const base = Math.min(W, H);
+    const s = clamp((base * headFrac) / sil.headW, 0.02, 32) * tf.sc;
+    const dx = W / 2 - s * sil.headCx + tf.dx;
+    const dy = H * topFrac - s * sil.top + tf.dy;
+    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
+  }
+
+  // 全身：按头顶→脚底的高度占画面 97% 取景，身体水平居中，完整保留人物。
+  // 人物较宽（如张开手臂）时以宽度为准缩小，保证全身不被左右裁切。
+  function frameFull(vw, vh, sil, W, H, tf) {
+    if (!sil || !(sil.h > 0)) return null;
+    const fitH = (H * FULL_FILL) / sil.h;
+    const fitW = (W * 0.98) / Math.max(1, sil.w);
+    const s = clamp(Math.min(fitH, fitW), 0.02, 32) * tf.sc;
+    const cx = (sil.left + sil.right) / 2;
+    const dx = W / 2 - s * cx + tf.dx;
+    const dy = H * TOP_MARGIN - s * sil.top + tf.dy;
+    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
+  }
+
   // 统一生成一帧的绘制参数；autoZoom 关闭时退化为整幅适配
   function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf) {
     if (!view || vw <= 0 || vh <= 0) return null;
@@ -788,43 +779,26 @@
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2 + tf.dx, dy: (H - dh) / 2 + tf.dy, dw, dh };
     }
-    // 半身：按头部大小归一化，头宽约占画面 50%，轮廓铺满高度（默认，参考图一）
+    // 半身像（默认，参考图二）：头宽约占画面 53.6%
     if (!mode || mode === 'half') {
-      const z = headZoomFromHead(sil, W, H);
-      if (!z) return null;
-      const s = z.s * tf.sc;
-      const dx = W / 2 - s * z.cx + tf.dx;
-      let dy = H * TOP_MARGIN - s * z.top;
-      // 轮廓未触底时整体下移补满（不改变头部尺寸），消除底部空白
-      if (Number.isFinite(z.bottom)) {
-        const gap = H - (dy + s * z.bottom);
-        if (gap > 0) dy += gap;
-      }
-      dy += tf.dy;
-      const srcX = -dx / s;
-      const srcY = -dy / s;
-      const srcW = W / s;
-      const srcH = H / s;
-      const x0 = Math.max(0, srcX);
-      const y0 = Math.max(0, srcY);
-      const x1 = Math.min(vw, srcX + srcW);
-      const y1 = Math.min(vh, srcY + srcH);
-      if (!(x1 > x0 && y1 > y0)) return null;
-      const tx = ((x0 - srcX) / srcW) * W;
-      const ty = ((y0 - srcY) / srcH) * H;
-      const tw = ((x1 - x0) / srcW) * W;
-      const th = ((y1 - y0) / srcH) * H;
-      return { sx: x0, sy: y0, sw: x1 - x0, sh: y1 - y0, dx: tx, dy: ty, dw: tw, dh: th };
+      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HALF_TOP_MARGIN, tf);
     }
-    const layout = cropComposeLayout(sil, W, H, mode, ratio, vw, vh);
+    // 头像（参考图一）：头宽约占画面 69.5%
+    if (mode === 'avatar') {
+      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, TOP_MARGIN, tf);
+    }
+    // 全身像（参考图三）：人物完整保留，高度约占画面 97%
+    if (mode === 'full') {
+      return frameFull(vw, vh, sil, W, H, tf);
+    }
+    const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
     if (!layout) return null;
     const s = layout.s * tf.sc;
     const dw = layout.srcW * s;
     const dh = layout.srcH * s;
     // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
     const dx = (W - dw) / 2 + tf.dx;
-    // 全身像按整幅画面居中放置，其余模式贴顶（留白 0.3%）
-    const dy = (layout.whole ? (H - dh) / 2 : H * TOP_MARGIN) + tf.dy;
+    const dy = H * TOP_MARGIN + tf.dy;
     return { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx, dy, dw, dh };
   }
 
