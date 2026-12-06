@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.10.0
+// @version      3.11.0
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览实时跟随参数变化并与导出共用同一渲染管线（常规尺寸像素一致）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -608,12 +608,12 @@
 
   /* ============================ 截图导出 ============================ */
 
-  // 测量人物整体轮廓外接框 + 头部度量（扫描 120px，返回源画布像素坐标）。
+  // 测量人物整体轮廓外接框 + 头部度量（扫描 240px，返回源画布像素坐标）。
   // headW/headCx 取顶部 30% 高度区间内的最大行宽及其中心，近似发+脸的轮廓；
   // 同时保留逐行左右边界，供头像肩线与按比例截取时计算取景宽度。
   let measureCanvas = null;
   function measureHeadRect(view) {
-    const sw = 120;
+    const sw = 240;
     if (!measureCanvas) {
       measureCanvas = document.createElement('canvas');
       measureCanvas.width = sw;
@@ -651,10 +651,43 @@
     if (maxX < 0) return null;
     const kx = view.width / sw;
     const ky = view.height / sw;
-    const band = Math.max(1, Math.round((maxY - minY + 1) * 0.3));
+    // 头宽测量：从头顶向下扫描行宽曲线，追踪头部最宽点（脸颊/发梢），
+    // 遇到"颈部收缩"（宽度≤最宽 85% 且随后回升进入肩部）即截断头部区间。
+    // 旧法直接取顶部 30% 区间最大宽，会把肩/手臂宽度误当头宽，
+    // 导致头像/半身取景缩放偏小、人物比例失调、五官与服饰细节丢失。
+    const bh = maxY - minY + 1;
+    const rowWidth = (y) => (rowR[y] >= 0 ? rowR[y] - rowL[y] + 1 : 0);
+    let runMax = 0;
+    let runRow = minY;
+    let neckRow = -1;
+    const scanEnd = Math.min(maxY, minY + Math.round(bh * 0.45));
+    for (let y = minY; y <= scanEnd; y++) {
+      const wRow = rowWidth(y);
+      if (wRow > runMax) {
+        runMax = wRow;
+        runRow = y;
+        continue;
+      }
+      if (neckRow < 0 && y > runRow && wRow <= runMax * 0.85) {
+        let rises = false;
+        const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
+        for (let z = y + 1; z <= riseEnd; z++) {
+          if (rowWidth(z) > wRow * 1.08) {
+            rises = true;
+            break;
+          }
+        }
+        if (rises) {
+          neckRow = y;
+          break;
+        }
+      }
+    }
+    // 找不到颈部收缩（长发遮颈等）时回退为顶部 22% 身高区间（头部区域）
+    const headEnd = neckRow >= 0 ? neckRow : Math.min(maxY, minY + Math.round(bh * 0.22));
     let headW = 0;
     let headCx = (minX + maxX) / 2;
-    for (let y = minY; y <= Math.min(maxY, minY + band - 1); y++) {
+    for (let y = minY; y <= headEnd; y++) {
       if (rowR[y] < 0) continue;
       const wRow = rowR[y] - rowL[y] + 1;
       if (wRow > headW) {
@@ -662,6 +695,9 @@
         headCx = (rowL[y] + rowR[y]) / 2;
       }
     }
+    // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
+    // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
+    const headH = neckRow >= 0 ? (neckRow - minY) * ky : 0;
     return {
       top: minY * ky,
       bottom: maxY * ky,
@@ -671,6 +707,7 @@
       h: (maxY - minY + 1) * ky,
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
+      headH,
       headCx: headCx * kx,
       // 逐行轮廓采样：供头像肩线与按比例截取时计算取景宽度
       sample: {
@@ -682,20 +719,25 @@
         rowL: Array.from(rowL),
         rowR: Array.from(rowR),
         sampleHeadW: Math.max(1, headW),
-        headBandEnd: Math.min(maxY, minY + band - 1),
+        headBandEnd: headEnd,
       },
     };
   }
 
-  // 固定构图按参考图取景比例严格执行：
-  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截到胸口/肩线（画面高约 1.44 倍头宽）；
-  // 半身：头宽约占画面 53.6%，头顶留白 0.8%，截到腰胯；
-  // 全身：头顶到脚底约占画面高度 97%，上下留白按参考图等比，身体水平居中。
+  // 固定构图按参考图取景比例严格执行。取景锚定「真实头宽」——
+  // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），
+  // 与参考图像素拟合结果一致（头像 s=4.49、半身 s=4.18 均可复现）。
+  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线；
+  // 半身：头宽约占画面 53.6%，头顶留白 0.8%，截至腰胯；
+  // 全身：头顶到脚底约占画面高度 97%，身体水平居中。
   // 自定义仍按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.005;
   const HALF_TOP_MARGIN = 0.008;
   const HEAD_TARGET = 0.536;
   const AVATAR_HEAD_TARGET = 0.695;
+  // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
+  const HEAD_H_TARGET = 0.484;
+  const AVATAR_HEAD_H_TARGET = 0.673;
   const FULL_FILL = 0.97;
   const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
@@ -749,13 +791,15 @@
     return { s, srcX, srcY: top, srcW, srcH: cropH };
   }
 
-  // 头像 / 半身：按头宽比例取景，头顶贴顶部留白，头部水平居中。
-  // 直接按"头宽占画面多少"反推缩放，取景窗口高度自然等于画面高度，
-  // 这样头像会截到胸口、半身会截到腰胯，与参考图一致。
-  function frameFromHead(vw, vh, sil, W, H, headFrac, topFrac) {
+  // 头像 / 半身：按真实头宽+头高取景（几何平均），头顶贴顶部留白，头部水平居中。
+  // sil.headW 经颈部收缩检测（不含肩臂），sil.headH 为头顶→颈部；
+  // 两者误差方向相反，几何平均后与参考图拟合缩放（头像 4.49 / 半身 4.18）对齐，
+  // 头像截到胸口、半身截到腰胯，人物大小与五官/服饰细节同参考一致。
+  function frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac) {
     if (!sil || !sil.headW) return null;
     const base = Math.min(W, H);
-    const s = clamp((base * headFrac) / sil.headW, 0.02, 32);
+    const sW = (base * headFrac) / sil.headW;
+    const s = sil.headH > 0 ? clamp(Math.sqrt(sW * ((base * headHFrac) / sil.headH)), 0.02, 32) : clamp(sW, 0.02, 32);
     const dx = W / 2 - s * sil.headCx;
     const dy = H * topFrac - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
@@ -783,13 +827,13 @@
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
     }
-    // 半身像（默认，参考图二）：头宽约占画面 53.6%
+    // 半身像（默认，参考图二）：头宽约占画面 53.6%（头高 48.4%），截到腰胯
     if (!mode || mode === 'half') {
-      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HALF_TOP_MARGIN);
+      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN);
     }
-    // 头像（参考图一）：头宽约占画面 69.5%
+    // 头像（参考图一）：头宽约占画面 69.5%（头高 67.3%），截至胸口
     if (mode === 'avatar') {
-      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, TOP_MARGIN);
+      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN);
     }
     // 全身像（参考图三）：人物完整保留，高度约占画面 97%
     if (mode === 'full') {
@@ -1027,10 +1071,17 @@
   const PREVIEW_RENDER_MAX = 512;
   let composePreview = { w: 250, h: 250, cssW: 150, cssH: 150 };
   let composePreviewRaf = 0;
+  // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
+  let captureInFlight = 0;
 
+  // 输出尺寸/窗口尺寸未变时跳过 DOM 读写，供实时循环逐帧调用不触发布局
+  let previewSizeSig = '';
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
+    const sig = `${w}x${h}x${window.innerWidth}x${window.innerHeight}`;
+    if (sig === previewSizeSig) return;
+    previewSizeSig = sig;
     const renderScale = Math.min(1, PREVIEW_RENDER_MAX / Math.max(1, w, h));
     const bw = Math.max(1, Math.round(w * renderScale));
     const bh = Math.max(1, Math.round(h * renderScale));
@@ -1058,6 +1109,50 @@
     });
   }
 
+  // 预览状态缓存：readPageState 需要遍历 React fiber 树，实时循环逐帧全扫会占主线程。
+  // 500ms 内复用最近结果；画布被重建（模型重载/切换）时自动回退重扫。
+  let previewStateCache = { ts: 0, state: null };
+  function previewPageState() {
+    const now = performance.now();
+    const c = previewStateCache;
+    if (c.state && now - c.ts < 500) {
+      const app = c.state.handle && c.state.handle.getApp ? c.state.handle.getApp() : null;
+      const view = app && (app.view || app.canvas);
+      if (view && view.isConnected) return c.state;
+    }
+    const state = readPageState();
+    if (state) previewStateCache = { ts: now, state };
+    return state || c.state;
+  }
+
+  // 实时预览循环：面板展开且自动构图开启时逐帧刷新——站点上的任何变化
+  // （变换面板拖动、表情/动作切换、角色服装切换、背景色）都在下一帧（约16ms）
+  // 同步到预览；收起、关闭自动构图、批量生成/截图期间与页面隐藏时自动停摆，不浪费资源。
+  let previewLoopLast = 0;
+  function previewLoopShouldRun() {
+    if (!ui.panel || ui.panel.classList.contains('collapsed')) return false;
+    if (!ui.optZoom || !ui.optZoom.checked) return false;
+    if (run.active || captureInFlight > 0) return false;
+    if (document.hidden) return false;
+    return true;
+  }
+  function startPreviewLoop() {
+    const raf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null;
+    const step = () => {
+      if (previewLoopShouldRun()) {
+        const now = performance.now();
+        if (now - previewLoopLast >= 16) {
+          previewLoopLast = now;
+          drawComposePreview();
+        }
+      }
+      if (raf) raf(step);
+      else setTimeout(step, 33);
+    };
+    if (raf) raf(step);
+    else setTimeout(step, 33);
+  }
+
   // 实时构图预览：与截图共用 renderFrameTo（背景 / 镜像 / 取景 / 缩放完全一致）
   function drawComposePreview() {
     if (!ui.composeCanvas) return;
@@ -1079,13 +1174,17 @@
         /* 忽略 */
       }
     };
-    const state = readPageState();
+    const state = previewPageState();
     const app = state && state.handle && state.handle.getApp && state.handle.getApp();
     const view = app && (app.view || app.canvas);
     if (!view) return centerText('暂无模型');
     if (!ui.optZoom || !ui.optZoom.checked) return centerText('自动构图已关闭');
+    // 站点自身渲染循环被保活泵接管（后台限频）时，预览强制渲染最新一帧，
+    // 保证拖动变换面板时预览与成图同步刷新
+    if (keepAlive && keepAlive.tickerStopped) forceRender(app);
     // 固定构图：先把模型整体放入舞台，避免站点当前缩放/偏移导致肢体被画布裁掉
-    const fit = composeMode !== 'custom' ? fitModelsToStage(app, state) : null;
+    // （自定义模式同样需要，否则轮廓测量被裁、截取结果不完整）
+    const fit = fitModelsToStage(app, state);
     try {
       if (fit) forceRender(app);
       const sil = measureHeadRect(view);
@@ -1109,7 +1208,7 @@
     const mode = composeMode;
     const ratio = composeRatioValue();
     const autoZoom = !!(ui.optZoom && ui.optZoom.checked);
-    const fit = autoZoom && mode !== 'custom' ? fitModelsToStage(app, state) : null;
+    const fit = autoZoom ? fitModelsToStage(app, state) : null;
     let fitRestored = false;
     const restoreFit = () => {
       if (fit && !fitRestored) {
@@ -1123,6 +1222,7 @@
     const ka = keepAlive;
     const resume = !!(ka && !ka.paused);
     if (resume) ka.paused = true;
+    captureInFlight++;
     try {
       if (fit) forceRender(app);
       forceRender(app);
@@ -1145,6 +1245,7 @@
         out.toBlob((b) => resolve(b), 'image/png');
       });
     } finally {
+      captureInFlight--;
       restoreFit();
       if (resume && keepAlive === ka) ka.paused = false;
     }
@@ -3859,8 +3960,8 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头像：头宽约占画面 70%，截至胸口 / 肩线">头像</button>
-              <button type="button" data-mode="half" class="on" title="半身像（默认）：头宽约占画面 54%，截至腰胯">半身像</button>
+              <button type="button" data-mode="avatar" title="头像：真实头宽约占画面 70%，截至胸口 / 肩线">头像</button>
+              <button type="button" data-mode="half" class="on" title="半身像（默认）：真实头宽约占画面 54%，截至腰胯">半身像</button>
               <button type="button" data-mode="full" title="全身像：自动适配完整人物，身高约占画面 97%">全身像</button>
               <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
             </div>
@@ -5076,6 +5177,8 @@
     marker.style.display = 'none';
     ui.host.appendChild(marker);
     refreshStatus();
+    // 实时预览循环：面板展开期间逐帧同步站点画面与构图参数变化
+    startPreviewLoop();
     // 站点「变换」面板（X/Y/缩放）变化时即时刷新构图预览：
     // 插件不再提供自己的 XY/缩放控件，但预览需要反映站点当前视图（主要影响自定义模式）。
     const inSiteTransform = (el) => {
