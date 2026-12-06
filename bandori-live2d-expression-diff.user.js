@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.3.0
+// @version      3.3.1
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1915,6 +1915,8 @@
         loose.forEach((f, i) => setTimeout(() => downloadBlob(f.blob, f.name), i * 300));
       }
       setProgress(tasks.length, tasks.length, '完成');
+      // 统计/展示前去重：相同帧的重复失败只保留一条
+      mergeResultArrays(failed, skipped);
       if (skipped.length) logWarn(`本批因卡顿跳过 ${skipped.length} 帧：`, skipped);
       if (failed.length || skipped.length) {
         const n = failed.length + skipped.length;
@@ -1947,6 +1949,7 @@
       }
       if (cancelled) setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
       else setProgress(done, total, packaged ? '生成失败 · 部分结果已导出' : '生成失败');
+      mergeResultArrays(failed, skipped);
       setRunResult(failed, skipped);
     } finally {
       clearInterval(progTimer);
@@ -3035,6 +3038,8 @@
       if (zipImageCount !== costumeAdded) logWarn('ZIP 图片数与采集计数不一致，可能存在重复覆盖或遗漏');
 
       const notes = [];
+      // 统计前先去重：同一模型的多条失败记录合并，未完成项不重复计数
+      mergeResultArrays(failed, skipped);
       if (failed.length) notes.push(`失败 ${failed.length} 项`);
       if (skipped.length) notes.push(`跳过 ${skipped.length} 项`);
 
@@ -3978,11 +3983,49 @@
     return `${who}：${item.msg || '生成失败'}`;
   }
 
+  // 唯一键：同一角色+服装（同一模型）只保留一条；字符串按完整文本去重
+  function resultKey(item) {
+    if (typeof item === 'string') return 'txt:' + item;
+    if (!item) return 'txt:';
+    return `${item.char || ''}|${item.costume || ''}`;
+  }
+
+  // 同一清单内去重，保留最新一次记录
+  function dedupeResultList(list) {
+    const map = new Map();
+    for (const it of Array.isArray(list) ? list : []) {
+      if (!it) continue;
+      const key = resultKey(it);
+      if (map.has(key)) map.delete(key); // 删除后重插，保证保留最新且顺序稳定
+      map.set(key, it);
+    }
+    return [...map.values()];
+  }
+
+  // 合并失败/跳过：各自去重；同一模型同时存在两种状态时只保留"失败"（更严重）
+  function mergeResultArrays(failed, skipped) {
+    const f = dedupeResultList(failed);
+    const seen = new Set(f.map(resultKey));
+    const s = dedupeResultList(skipped).filter((it) => !seen.has(resultKey(it)));
+    // 原地更新，保证调用方数组（batchResult / 批次局部数组）与展示、统计一致
+    if (Array.isArray(failed)) {
+      failed.length = 0;
+      failed.push(...f);
+    }
+    if (Array.isArray(skipped)) {
+      skipped.length = 0;
+      skipped.push(...s);
+    }
+    return { failed: f, skipped: s };
+  }
+
   // 展示失败 / 卡顿跳过清单；结构化记录会带「重试并入包」按钮
   function setRunResult(failed, skipped) {
     if (!ui.resultDetail || !ui.rdBody) return;
-    const bad = (Array.isArray(failed) ? failed : []).filter(Boolean);
-    const skip = (Array.isArray(skipped) ? skipped : []).filter(Boolean);
+    // 严格去重：同一模型、同一状态只保留一条，避免重试后重复累加展示
+    const merged = mergeResultArrays(failed, skipped);
+    const bad = merged.failed;
+    const skip = merged.skipped;
     displayedResult = { failed: bad, skipped: skip };
     const retryableCount = [...bad, ...skip].filter((x) => x && x.retryable).length;
     ui.rdBody.textContent = '';
@@ -4119,6 +4162,7 @@
       showFailure('JSZip 未加载，无法重试并加入打包队列。', () => retryAllFailed(), '重试未完成项');
       return;
     }
+    mergeResultArrays(batchResult.failed, batchResult.skipped);
     batchResult.attempts = new Map(); // 手动一键重试重置上限，每项最多再试 3 次
     logInfo(`一键重试未完成项：${batchResult.failed.length + batchResult.skipped.length} 项`);
     if (ui.rdRetryAll) ui.rdRetryAll.disabled = true;
@@ -4294,6 +4338,8 @@
     }
     autoRetryActive = true;
     refreshPackBar();
+    // 重试前先合并重复记录，避免同一模型被重复排队与重复统计
+    mergeResultArrays(batchResult.failed, batchResult.skipped);
     setRunResult(batchResult.failed, batchResult.skipped); // 重试期间禁用清单按钮
     const attempts = batchResult.attempts || (batchResult.attempts = new Map());
     logInfo(`${tag}开始：未完成 ${batchResult.failed.length + batchResult.skipped.length} 项，单项最多 ${MAX} 次${force ? '（手动触发）' : `，开关=${autoRetryEnabled() ? '开' : '关'}`}`);
@@ -4301,6 +4347,7 @@
       let round = 0;
       while (round < MAX && enabled()) {
         round++;
+        mergeResultArrays(batchResult.failed, batchResult.skipped);
         const seen = new Set();
         const targets = [];
         const list = [...batchResult.failed, ...batchResult.skipped];
@@ -4343,6 +4390,7 @@
           logInfo(`${prefix}：${label} ${still ? '仍未成功，稍后继续重试' : '已成功，结果已加入打包队列'}`);
         }
       }
+      mergeResultArrays(batchResult.failed, batchResult.skipped);
       const remaining = [...batchResult.failed, ...batchResult.skipped].filter((x) => x && x.retryable);
       if (!remaining.length) {
         if (packQueue.count) {
