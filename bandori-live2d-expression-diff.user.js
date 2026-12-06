@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.13
+// @version      3.0.14
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1704,7 +1704,9 @@
     let zip = null;
     const loose = [];
     const skipped = [];
+    const failed = [];
     const watchdog = startStallWatchdog();
+    hideRunResult();
     run.currentModel = state.selectedModel || '';
 
     try {
@@ -1818,8 +1820,11 @@
             skipped.push(taskLabel(task));
             logWarn(`任务「${taskLabel(task)}」卡顿，已跳过并继续`);
           } else {
-            logWarn(`任务「${taskLabel(task)}」失败：${e && e.message ? e.message : e}`);
+            const msg = e && e.message ? e.message : String(e);
+            failed.push(`${taskLabel(task)}：${msg}`);
+            logWarn(`任务「${taskLabel(task)}」失败：${msg}`);
           }
+          setRunResult(failed, skipped);
         } finally {
           clearInterval(stallTimer);
           signal.removeEventListener('abort', onGlobalAbort);
@@ -1835,6 +1840,7 @@
       }
       setProgress(tasks.length, tasks.length, '完成');
       if (skipped.length) logWarn(`本批因卡顿跳过 ${skipped.length} 帧：`, skipped);
+      setRunResult(failed, skipped);
     } catch (err) {
       if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') console.error('[表情差分助手]', err);
       // 终止时把已经截完的部分也打包下载，避免白跑
@@ -1853,6 +1859,7 @@
         /* 忽略打包失败 */
       }
       setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
+      setRunResult(failed, skipped);
     } finally {
       clearInterval(progTimer);
       watchdog.stop();
@@ -2513,15 +2520,16 @@
     setSiteBatchButtonDisabled(true);
     const progTimer = setInterval(() => setSiteBatchButtonDisabled(true), 500);
     let done = 0;
+    const failed = [];
+    const skipped = []; // 卡顿被自动跳过的任务
     const watchdog = startStallWatchdog();
+    hideRunResult();
 
     try {
       await ensureSource(source);
       const charTrigger = charSelectTrigger();
       const costTrigger = costumeSelectTrigger();
       if (!charTrigger || !costTrigger) throw Error('未找到角色/服装下拉框');
-      const failed = [];
-      const skipped = []; // 卡顿被自动跳过的任务
       const usedNames = new Set();
       // 角色 / 服装 两级目录：每个角色一个一级文件夹，每套服装一个子文件夹
       const charFolderMap = new Map(); // 角色名 -> 一级目录名
@@ -2568,6 +2576,7 @@
           if (!costumes.length) {
             logWarn(`角色「${c.name}」没有可截取的服装，已跳过`);
             failed.push(`${c.name}：未发现服装`);
+            setRunResult(failed, skipped);
             continue;
           }
           logInfo(`角色「${c.name}」：准备截取 ${costumes.length} 套服装`);
@@ -2703,6 +2712,7 @@
                 failed.push(`${cname}：${msg}`);
                 logWarn(`服装「${cname}」截取失败：${msg}`);
               }
+              setRunResult(failed, skipped);
             } finally {
               clearInterval(stallTimer);
               signal.removeEventListener('abort', onGlobalAbort);
@@ -2712,6 +2722,7 @@
             if (charSwitchFails >= 2 && charImages === 0) {
               logWarn(`角色「${c.name}」连续 ${charSwitchFails} 套模型无法切换，跳过其余服装，继续下一个角色`);
               skipped.push(`${c.name}（其余服装）`);
+              setRunResult(failed, skipped);
               break;
             }
           }
@@ -2719,6 +2730,7 @@
           if (e && e.message === 'Cancelled') throw e;
           failed.push(`${c.name}：${e.message || e}`);
           logWarn(`角色「${c.name}」处理失败：${e && e.message ? e.message : e}`);
+          setRunResult(failed, skipped);
         }
       }
 
@@ -2737,6 +2749,7 @@
       logInfo(`批量完成：共生成 ${done} 张，角色 ${charSelections.length} 个，失败 ${failed.length} 项，卡顿跳过 ${skipped.length} 项`);
       if (failed.length) console.warn('[表情差分助手] 失败项：', failed);
       if (skipped.length) console.warn('[表情差分助手] 因卡顿跳过的服装：', skipped);
+      setRunResult(failed, skipped);
     } catch (err) {
       if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') { console.error('[表情差分助手]', err); alert('生成失败：' + (err.message || err)); }
       // 终止时把已生成的部分也打包下载
@@ -2752,6 +2765,7 @@
         /* 忽略打包失败 */
       }
       setProgress(done, 0, packaged ? '已终止 · 部分结果已导出' : '已终止');
+      setRunResult(failed, skipped);
     } finally {
       clearInterval(progTimer);
       watchdog.stop();
@@ -2968,6 +2982,19 @@
         .pk-cc { background:var(--edp-soft); color:var(--edp-muted); }
         .prog { display:none; flex-direction:column; gap:6px; border:1px solid var(--edp-accent-line); border-radius:11px; padding:9px; background:var(--edp-accent-soft); }
         .prog.open { display:flex; }
+        .result-detail { display:none; border:1px solid var(--edp-line); border-radius:11px; background:var(--edp-card); overflow:hidden; }
+        .result-detail.open { display:block; }
+        .rd-head { display:flex; align-items:center; gap:6px; padding:6px 9px; font-size:11px; font-weight:700;
+          color:var(--edp-accent); background:var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
+        .rd-head .sp { flex:1; }
+        .rd-body { max-height:170px; overflow:auto; padding:6px 9px; font-size:11px; line-height:1.6; color:var(--edp-muted); }
+        .rd-sec { margin:2px 0 6px; }
+        .rd-sec b { color:var(--edp-text); }
+        .rd-item { word-break:break-all; }
+        .rd-item.bad { color:#dc2626; }
+        .rd-item.skip { color:#d97706; }
+        .rd-body::-webkit-scrollbar { width:6px; }
+        .rd-body::-webkit-scrollbar-thumb { background:var(--edp-accent-line); border-radius:999px; }
         .bar { height:6px; border-radius:999px; background:var(--edp-soft); overflow:hidden; }
         .fill { height:100%; width:0%; background:var(--edp-accent); border-radius:999px; transition:width .3s ease; }
         .prog.indet .fill { width:40%; transition:none; animation:edpindet 1.2s ease-in-out infinite; }
@@ -3018,6 +3045,13 @@
               <button class="act warn" id="btnPause">暂停</button>
               <button class="act danger" id="btnCancel">终止</button>
             </div>
+          </div>
+          <div class="result-detail" id="resultDetail">
+            <div class="rd-head">本次未完成项<span class="sp"></span>
+              <button class="mini" id="rdCopy" title="复制清单">⧉</button>
+              <button class="mini" id="rdClose" title="关闭">×</button>
+            </div>
+            <div class="rd-body" id="rdBody"></div>
           </div>
           <div class="hint">生成时可切换到其他标签页</div>
         </div>
@@ -3075,6 +3109,8 @@
     ui.progText = root.getElementById('progText');
     ui.btnCancel = root.getElementById('btnCancel');
     ui.btnPause = root.getElementById('btnPause');
+    ui.resultDetail = root.getElementById('resultDetail');
+    ui.rdBody = root.getElementById('rdBody');
     ui.optZip = root.getElementById('optZip');
     ui.optFast = root.getElementById('optFast');
     ui.optDelay = root.getElementById('optDelay');
@@ -3142,6 +3178,43 @@
     });
     ui.btnPreview.addEventListener('click', togglePreview);
     ui.btnPickChars.addEventListener('click', openPicker);
+    // 未完成项清单：关闭 / 复制
+    root.getElementById('rdClose').addEventListener('click', () => hideRunResult());
+    root.getElementById('rdCopy').addEventListener('click', async () => {
+      const btn = root.getElementById('rdCopy');
+      if (!ui.rdBody) return;
+      const lines = [];
+      ui.rdBody.querySelectorAll('.rd-sec').forEach((sec) => {
+        const head = sec.querySelector('b');
+        if (head) lines.push(head.textContent);
+        sec.querySelectorAll('.rd-item').forEach((it) => lines.push(it.textContent));
+      });
+      const text = lines.join('\n');
+      if (!text) return;
+      let ok = false;
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;';
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand('copy');
+          ta.remove();
+        } catch {
+          ok = false;
+        }
+      }
+      btn.textContent = ok ? '✓' : '×';
+      btn.title = ok ? '已复制清单' : '复制失败，请手动选择文本';
+      setTimeout(() => {
+        btn.textContent = '⧉';
+        btn.title = '复制清单';
+      }, 1500);
+    });
     ui.sizePresets.querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
         const s = b.getAttribute('data-size');
@@ -3429,6 +3502,43 @@
     ui.prog.classList.remove('indet');
     ui.progFill.style.width = '0%';
     ui.progText.textContent = text;
+  }
+
+  // 隐藏「本次未完成项」清单
+  function hideRunResult() {
+    if (!ui.resultDetail) return;
+    ui.resultDetail.classList.remove('open');
+    if (ui.rdBody) ui.rdBody.textContent = '';
+  }
+
+  // 展示失败 / 卡顿跳过清单；两组都为空时自动隐藏
+  function setRunResult(failed, skipped) {
+    if (!ui.resultDetail || !ui.rdBody) return;
+    const bad = (Array.isArray(failed) ? failed : []).filter(Boolean);
+    const skip = (Array.isArray(skipped) ? skipped : []).filter(Boolean);
+    ui.rdBody.textContent = '';
+    if (!bad.length && !skip.length) {
+      ui.resultDetail.classList.remove('open');
+      return;
+    }
+    const addSection = (title, items, cls) => {
+      if (!items.length) return;
+      const sec = document.createElement('div');
+      sec.className = 'rd-sec';
+      const head = document.createElement('b');
+      head.textContent = `${title}（${items.length}）`;
+      sec.appendChild(head);
+      items.forEach((text) => {
+        const row = document.createElement('div');
+        row.className = `rd-item ${cls}`;
+        row.textContent = `· ${text}`;
+        sec.appendChild(row);
+      });
+      ui.rdBody.appendChild(sec);
+    };
+    addSection('生成失败', bad, 'bad');
+    addSection('卡顿跳过', skip, 'skip');
+    ui.resultDetail.classList.add('open');
   }
 
   function setPauseUI(paused) {
