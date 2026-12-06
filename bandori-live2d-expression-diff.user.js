@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.12
+// @version      3.0.13
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -2003,6 +2003,10 @@
 
   async function openDropdown(trigger, waitMs = 2500) {
     if (!trigger) return { opts: [], root: document };
+    // 下拉可能已经展开（后台切换时点击常丢失）：直接复用已有选项，避免"点一下反而关掉"
+    let root = dropdownRoot(trigger);
+    let opts = Array.from(root.querySelectorAll('[role="option"]'));
+    if (opts.length) return { opts, root };
     // 触发按钮可能在视口外：先滚动到可见，避免点空
     try {
       await scrollIntoViewSafe(trigger, 1000);
@@ -2010,9 +2014,8 @@
       /* 忽略 */
     }
     await clickElement(trigger);
-    const deadline = Date.now() + waitMs;
-    let root = dropdownRoot(trigger);
-    let opts = [];
+    // 后台标签页渲染更慢，等待窗口放宽
+    const deadline = Date.now() + (document.hidden ? Math.max(waitMs, 4000) : waitMs);
     while (Date.now() < deadline) {
       opts = Array.from(root.querySelectorAll('[role="option"]'));
       if (opts.length) break;
@@ -2213,9 +2216,18 @@
     while (Date.now() < deadline) {
       if (signal.aborted) throw Error('Cancelled');
       const st = readPageState();
-      if (st && st.selectedModel === costumeText && st.motions && Object.keys(st.motions).length > 0) {
-        return st;
+      // 触发器文本也算切换成功的信号：部分静态/无动作模型不会写 selectedModel
+      let trigTxt = '';
+      try {
+        trigTxt = (costumeSelectTrigger()?.textContent || '').trim();
+      } catch {
+        trigTxt = '';
       }
+      const nameMatched =
+        !!(st && st.selectedModel === costumeText) ||
+        (!!trigTxt && (trigTxt === costumeText || trigTxt.includes(costumeText) || costumeText.includes(trigTxt)));
+      // 注意：不再要求 motions/expressions 非空——无表情/无动作模型也要能截一张
+      if (st && nameMatched) return st;
       // 舞台空了（模型被卸载/加载失败）超过 8 秒直接报错，快速进入下一个任务
       if (!st) {
         if (!nullSince) nullSince = Date.now();
@@ -2224,6 +2236,12 @@
         }
       } else {
         nullSince = 0;
+        // 后台/最小化时 rAF 暂停：主动渲染，确保模型加载与状态落地
+        try {
+          forceRender(st.handle && st.handle.getApp && st.handle.getApp());
+        } catch {
+          /* 忽略 */
+        }
       }
       if (!logged) {
         logged = true;
@@ -2553,6 +2571,8 @@
             continue;
           }
           logInfo(`角色「${c.name}」：准备截取 ${costumes.length} 套服装`);
+          let charSwitchFails = 0; // 该角色连续"模型切不过去"的次数
+          let charImages = 0; // 该角色已生成图片数
           for (const cname of costumes) {
             await pauseGate(signal);
             run.currentModel = cname;
@@ -2586,6 +2606,7 @@
                 logWarn(`「${cname}」25 秒无响应，已跳过该任务，自动继续下一套`);
               }
             }, 2000);
+            let costumeFiles = 0; // 本套服装已生成图片数（供跳过判定使用）
             try {
               const ctNow = costumeSelectTrigger();
               await selectDropdownOption(ctNow, cname, { tries: 2, retryDelay: 400, waitMs: 1200 });
@@ -2619,6 +2640,8 @@
                 const matches = await computeSmartMatches(state, () => {});
                 for (const m of matches) tasks.push({ motion: m.motion, expr: m.expr });
               }
+              // 无动作、无表情的静态模型也至少截一张，不做整体跳过
+              if (!tasks.length) tasks.push({ motion: null, expr: null });
               // 一级：角色文件夹；二级：服装文件夹；图片放在服装文件夹内
               const charFolder = charFolderFor(c.name);
               const costumeBase = sanitize(cname) || 'costume';
@@ -2628,7 +2651,6 @@
               }
               usedCostumeFolders.add(`${charFolder}/${costumeFolder}`);
               const folder = `${charFolder}/${costumeFolder}`;
-              let costumeFiles = 0;
               for (const task of tasks) {
                 await pauseGate(signal);
                 if (siteBatchRunning()) throw Error('Cancelled');
@@ -2671,16 +2693,26 @@
               watchdog.touch();
             } catch (e) {
               if (e && e.message === 'Cancelled' && !taskAc.skip) throw e;
+              const msg = e && e.message ? e.message : String(e);
+              const switchFailed = /模型未切换|模型已丢失/.test(msg);
               if (taskAc.skip) {
                 skipped.push(cname);
                 logWarn(`服装「${cname}」卡顿，已跳过并继续后续任务`);
               } else {
-                failed.push(`${cname}：${e.message || e}`);
-                logWarn(`服装「${cname}」截取失败：${e && e.message ? e.message : e}`);
+                if (switchFailed) charSwitchFails += 1;
+                failed.push(`${cname}：${msg}`);
+                logWarn(`服装「${cname}」截取失败：${msg}`);
               }
             } finally {
               clearInterval(stallTimer);
               signal.removeEventListener('abort', onGlobalAbort);
+            }
+            charImages += costumeFiles > 0 ? 1 : 0;
+            // 同一角色连续多套切不过去且一张都没生成：直接跳到下一个角色，避免长时间卡在同一角色
+            if (charSwitchFails >= 2 && charImages === 0) {
+              logWarn(`角色「${c.name}」连续 ${charSwitchFails} 套模型无法切换，跳过其余服装，继续下一个角色`);
+              skipped.push(`${c.name}（其余服装）`);
+              break;
             }
           }
         } catch (e) {
