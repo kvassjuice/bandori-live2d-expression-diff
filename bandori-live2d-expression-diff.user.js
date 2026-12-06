@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.3.2
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.4.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的头像/半身/全身/自定义比例构图（含离群尺寸自动校正）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -668,6 +668,18 @@
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
       headCx: headCx * kx,
+      // 逐行轮廓采样：供头像/自定义截取按行计算实际宽度与肩线位置
+      sample: {
+        sw,
+        kx,
+        ky,
+        minY,
+        maxY,
+        rowL: Array.from(rowL),
+        rowR: Array.from(rowR),
+        sampleHeadW: Math.max(1, headW),
+        headBandEnd: Math.min(maxY, minY + band - 1),
+      },
     };
   }
 
@@ -676,6 +688,10 @@
   // 保证整批人物大小一致、顶部留白极小且底部无空白。
   const TOP_MARGIN = 0.003;
   const HEAD_TARGET = 0.5;
+  const AVATAR_SHOULDER = 1.55; // 头像模式：从头顶向下约 1.55 倍头宽处截到肩线
+  let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
+  let composePreviewTimer = null;
+
   function headZoomFromHead(sil, sizeW, sizeH) {
     if (!sil || !sil.headW) return null;
     const w = Number(sizeW) || 200;
@@ -687,6 +703,134 @@
     const sFill = silH > 0 ? (h * (1 - TOP_MARGIN)) / silH : 0;
     const s = clamp(Math.max(sHead, sFill), 0.02, 32);
     return { s, cx: sil.headCx, top: sil.top, bottom: sil.bottom };
+  }
+
+  // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
+  function cropWindowBounds(sil, topY, bottomY) {
+    const sp = sil && sil.sample;
+    if (sp && sp.rowL && sp.rowR) {
+      const { kx, ky, minY, maxY, rowL, rowR } = sp;
+      const y1 = clamp(Math.floor(topY / ky), minY, maxY);
+      const y2 = clamp(Math.ceil(bottomY / ky), minY, maxY);
+      let l = Infinity;
+      let r = -1;
+      for (let y = y1; y <= y2; y++) {
+        if (rowR[y] < 0 || rowL[y] >= sp.sw) continue;
+        if (rowL[y] < l) l = rowL[y];
+        if (rowR[y] > r) r = rowR[y];
+      }
+      if (r >= 0) return { left: l * kx, right: (r + 1) * kx };
+    }
+    return { left: sil.left, right: sil.right };
+  }
+
+  // 头像模式的截取底线：优先识别颈部后重新变宽的肩线，识别失败时按头宽估算
+  function avatarCropBottom(sil) {
+    const fallback = Math.min(sil.bottom, sil.top + sil.headW * AVATAR_SHOULDER);
+    const sp = sil.sample;
+    if (!sp || !sp.sampleHeadW) return fallback;
+    const { rowL, rowR, ky, maxY, sampleHeadW, headBandEnd } = sp;
+    const limit = Math.min(maxY, Math.round(headBandEnd + sampleHeadW * 0.9));
+    let neck = -1;
+    let minW = Infinity;
+    for (let y = headBandEnd + 1; y <= limit; y++) {
+      if (rowR[y] < 0 || rowL[y] >= sp.sw) continue;
+      const wRow = rowR[y] - rowL[y] + 1;
+      if (wRow < minW) {
+        minW = wRow;
+        neck = y;
+      }
+      if (neck > 0 && wRow > sampleHeadW * 0.85) {
+        return Math.min(sil.bottom, (y + 1) * ky);
+      }
+    }
+    return fallback;
+  }
+
+  // 头像 / 全身 / 自定义比例共用：按"从上到下"的截取窗口定位并等比放入画布
+  function cropComposeLayout(sil, W, H, mode, ratio) {
+    if (!sil || !(sil.h > 0)) return null;
+    const top = sil.top;
+    let bottom = sil.bottom;
+    if (mode === 'avatar') bottom = avatarCropBottom(sil);
+    else if (mode === 'custom') {
+      const r = clamp(Number(ratio) / 100, 0, 1);
+      bottom = top + sil.h * r;
+    }
+    bottom = clamp(bottom, top + 1, sil.bottom);
+    const cropH = bottom - top;
+    const b = cropWindowBounds(sil, top, bottom);
+    const cropW = Math.max(1, b.right - b.left);
+    const cropCx = (b.left + b.right) / 2;
+    const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / cropH), 0.02, 32);
+    return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: cropH, cropCx };
+  }
+
+  // 统一生成一帧的绘制参数；autoZoom 关闭时退化为整幅适配
+  function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf, baseline) {
+    if (!view || vw <= 0 || vh <= 0) return null;
+    if (!ui.optZoom || !ui.optZoom.checked) {
+      const fit = Math.min(W / vw, H / vh) * tf.sc;
+      const dw = vw * fit;
+      const dh = vh * fit;
+      return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2 + tf.dx, dy: (H - dh) / 2 + tf.dy, dw, dh };
+    }
+    if (!mode || mode === 'half') {
+      const z = baseline || headZoomFromHead(sil, W, H);
+      if (!z) return null;
+      const s = z.s * tf.sc;
+      const dx = W / 2 - s * z.cx + tf.dx;
+      let dy = H * TOP_MARGIN - s * z.top;
+      // 轮廓未触底时整体下移补满（不改变头部尺寸），消除底部空白
+      if (Number.isFinite(z.bottom)) {
+        const gap = H - (dy + s * z.bottom);
+        if (gap > 0) dy += gap;
+      }
+      dy += tf.dy;
+      const srcX = -dx / s;
+      const srcY = -dy / s;
+      const srcW = W / s;
+      const srcH = H / s;
+      const x0 = Math.max(0, srcX);
+      const y0 = Math.max(0, srcY);
+      const x1 = Math.min(vw, srcX + srcW);
+      const y1 = Math.min(vh, srcY + srcH);
+      if (!(x1 > x0 && y1 > y0)) return null;
+      const tx = ((x0 - srcX) / srcW) * W;
+      const ty = ((y0 - srcY) / srcH) * H;
+      const tw = ((x1 - x0) / srcW) * W;
+      const th = ((y1 - y0) / srcH) * H;
+      return { sx: x0, sy: y0, sw: x1 - x0, sh: y1 - y0, dx: tx, dy: ty, dw: tw, dh: th };
+    }
+    const layout = cropComposeLayout(sil, W, H, mode, ratio);
+    if (!layout) return null;
+    const s = layout.s * tf.sc;
+    const dw = layout.srcW * s;
+    const dh = layout.srcH * s;
+    const dx = W / 2 - s * layout.cropCx + tf.dx;
+    const dy = H * TOP_MARGIN + tf.dy;
+    return { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx, dy, dw, dh };
+  }
+
+  function composeRatioValue() {
+    const v = parseFloat(ui.composeRatio && ui.composeRatio.value);
+    return Number.isFinite(v) ? clamp(v, 0, 100) : 50;
+  }
+
+  function mirrorSettings() {
+    return {
+      h: !!(ui.mirrorH && ui.mirrorH.checked),
+      v: !!(ui.mirrorV && ui.mirrorV.checked),
+    };
+  }
+
+  // 镜像只作用于角色画面，不影响背景；返回是否应用了变换
+  function applyMirror(ctx, W, H) {
+    const m = mirrorSettings();
+    if (!m.h && !m.v) return false;
+    ctx.translate(m.h ? W : 0, m.v ? H : 0);
+    ctx.scale(m.h ? -1 : 1, m.v ? -1 : 1);
+    return true;
   }
 
   // 前置尺寸校验：逐帧测当前画面构图；度量失败或缩放明显离群（<0.5× 或 >2× 基准）
@@ -792,6 +936,82 @@
     };
   }
 
+  function syncComposeUI() {
+    const zoomOn = !!(ui.optZoom && ui.optZoom.checked);
+    if (ui.composePanel) ui.composePanel.classList.toggle('dim', !zoomOn);
+    if (ui.composeModes) {
+      ui.composeModes.querySelectorAll('button').forEach((b) => {
+        b.classList.toggle('on', b.getAttribute('data-mode') === composeMode);
+        b.disabled = !zoomOn;
+      });
+    }
+    if (ui.composeRatio) {
+      ui.composeRatio.disabled = !zoomOn || composeMode !== 'custom';
+      if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(composeRatioValue())}%`;
+    }
+  }
+
+  function syncComposePreviewSize() {
+    if (!ui.composeCanvas) return;
+    const { w, h } = getOutputSize();
+    const max = 180;
+    const scale = Math.min(max / Math.max(1, w), max / Math.max(1, h));
+    const cw = Math.max(80, Math.round(w * scale));
+    const ch = Math.max(80, Math.round(h * scale));
+    if (ui.composeCanvas.width !== cw) ui.composeCanvas.width = cw;
+    if (ui.composeCanvas.height !== ch) ui.composeCanvas.height = ch;
+  }
+
+  function scheduleComposePreview() {
+    if (composePreviewTimer) return;
+    composePreviewTimer = setTimeout(() => {
+      composePreviewTimer = null;
+      drawComposePreview();
+    }, 60);
+  }
+
+  // 实时构图预览：与截图共用 buildFrameDraw / applyMirror，保证预览与导出结果一致
+  function drawComposePreview() {
+    if (!ui.composeCanvas) return;
+    syncComposePreviewSize();
+    const W = ui.composeCanvas.width;
+    const H = ui.composeCanvas.height;
+    const ctx = ui.composeCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, W, H);
+    const centerText = (text) => {
+      ctx.fillStyle = 'rgba(127,127,127,.75)';
+      ctx.font = '11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      try {
+        ctx.fillText(text, W / 2, H / 2);
+      } catch {
+        /* 忽略 */
+      }
+    };
+    const state = readPageState();
+    const app = state && state.handle && state.handle.getApp && state.handle.getApp();
+    const view = app && (app.view || app.canvas);
+    if (!view) return centerText('暂无模型');
+    if (!ui.optZoom || !ui.optZoom.checked) return centerText('自动构图已关闭');
+    const sil = measureHeadRect(view);
+    const tf = getTransform();
+    const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue(), tf, null);
+    if (!draw) return centerText('无法测量构图');
+    try {
+      paintBackground(ctx, W, H, state.backgroundColor);
+    } catch {
+      /* 忽略 */
+    }
+    ctx.save();
+    applyMirror(ctx, W, H);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
+    ctx.restore();
+  }
+
   async function captureFrame(state, W, H, zoom) {
     const app = state.handle.getApp ? state.handle.getApp() : null;
     if (!app || !app.renderer) return null;
@@ -818,39 +1038,15 @@
       if (vw <= 0 || vh <= 0) return null;
 
       const tf = getTransform();
-      const z = zoom || (ui.optZoom && ui.optZoom.checked ? headZoomFromHead(measureHeadRect(view), W, H) : null);
-      if (z) {
-        const s = z.s * tf.sc;
-        const dx = W / 2 - s * z.cx + tf.dx;
-        let dy = H * TOP_MARGIN - s * z.top;
-        // 轮廓未触底时整体下移补满（不改变头部尺寸），消除底部空白
-        if (Number.isFinite(z.bottom)) {
-          const gap = H - (dy + s * z.bottom);
-          if (gap > 0) dy += gap;
-        }
-        dy += tf.dy;
-        // 可见源区域（夹紧到画布内，保证放大/缩小都定位正确）
-        const srcX = -dx / s;
-        const srcY = -dy / s;
-        const srcW = W / s;
-        const srcH = H / s;
-        const x0 = Math.max(0, srcX);
-        const y0 = Math.max(0, srcY);
-        const x1 = Math.min(vw, srcX + srcW);
-        const y1 = Math.min(vh, srcY + srcH);
-        if (x1 > x0 && y1 > y0) {
-          const tx = ((x0 - srcX) / srcW) * W;
-          const ty = ((y0 - srcY) / srcH) * H;
-          const tw = ((x1 - x0) / srcW) * W;
-          const th = ((y1 - y0) / srcH) * H;
-          blitHigh(ctx, view, x0, y0, x1 - x0, y1 - y0, tx, ty, tw, th);
-        }
-      } else {
-        // 未开启缩放：整幅等比适配，居中，不变形
-        const fit = Math.min(W / vw, H / vh) * tf.sc;
-        const dw = vw * fit;
-        const dh = vh * fit;
-        blitHigh(ctx, view, 0, 0, vw, vh, (W - dw) / 2 + tf.dx, (H - dh) / 2 + tf.dy, dw, dh);
+      const mode = composeMode;
+      const ratio = composeRatioValue();
+      const sil = ui.optZoom && ui.optZoom.checked ? measureHeadRect(view) : null;
+      const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf, zoom);
+      if (draw) {
+        ctx.save();
+        applyMirror(ctx, W, H);
+        blitHigh(ctx, view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
+        ctx.restore();
       }
 
       return await new Promise((resolve) => {
@@ -3262,6 +3458,10 @@
           plain: ui.optPlain.checked,
           zoom: ui.optZoom.checked,
           autoRetry: ui.optAutoRetry.checked,
+          composeMode,
+          composeRatio: composeRatioValue(),
+          mirrorH: !!(ui.mirrorH && ui.mirrorH.checked),
+          mirrorV: !!(ui.mirrorV && ui.mirrorV.checked),
           outW: ui.optOutW.value,
           outH: ui.optOutH.value,
           tfX: ui.optTfX.value,
@@ -3359,6 +3559,26 @@
         .num::-webkit-outer-spin-button, .num::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
         .num { appearance:textfield; -moz-appearance:textfield; }
         .num:focus { outline:none; border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
+        .compose-panel { display:flex; flex-direction:column; gap:7px; border:1px solid var(--edp-line); border-radius:11px;
+          padding:8px; background:var(--edp-soft); }
+        .compose-panel.dim { opacity:.65; }
+        .compose-modes { display:flex; gap:4px; flex-wrap:wrap; }
+        .compose-modes button { flex:1 1 auto; border:1px solid var(--edp-accent-line); background:var(--edp-card); color:var(--edp-muted);
+          border-radius:8px; padding:5px 4px; font-size:11px; cursor:pointer; transition:all .15s ease; }
+        .compose-modes button.on { background:var(--edp-accent); color:#fff; border-color:var(--edp-accent); font-weight:700; }
+        .compose-modes button:disabled { opacity:.45; cursor:not-allowed; }
+        .compose-range { display:flex; flex-direction:column; gap:4px; font-size:11px; color:var(--edp-text); }
+        .compose-range span { display:flex; justify-content:space-between; }
+        .compose-range input[type=range] { width:100%; accent-color:var(--edp-accent); cursor:pointer; }
+        .compose-range input[type=range]:disabled { opacity:.45; cursor:not-allowed; }
+        .compose-hint { font-size:10px; line-height:1.4; color:var(--edp-muted); }
+        .compose-mirror { display:flex; gap:10px; flex-wrap:wrap; font-size:11px; color:var(--edp-text); }
+        .compose-mirror label { display:flex; align-items:center; gap:5px; cursor:pointer; }
+        .compose-mirror input { width:14px; height:14px; margin:0; accent-color:var(--edp-accent); cursor:pointer; }
+        .compose-preview { display:flex; justify-content:center; align-items:center; min-height:80px; padding:4px;
+          border:1px dashed var(--edp-line); border-radius:9px;
+          background: repeating-conic-gradient(rgba(127,127,127,.12) 0% 25%, transparent 0% 50%) 50% / 12px 12px; }
+        .compose-preview canvas { display:block; max-width:100%; max-height:180px; border-radius:6px; }
         .act { border:none; border-radius:999px; height:40px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
           transition: transform .12s ease, box-shadow .12s ease; }
         .act:active { transform: scale(.975); }
@@ -3516,8 +3736,26 @@
             <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
             <label><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.01" min="0.001" max="10" step="any"> 秒）</label>
             <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
-            <label><input type="checkbox" id="optZoom" checked> 自动构图（半身）</label>
+            <label><input type="checkbox" id="optZoom" checked> 自动构图</label>
             <label title="失败、卡顿跳过或图片不完整的模型会自动重试，最多 3 次"><input type="checkbox" id="optAutoRetry" checked> 自动重试生成失败内容</label>
+          </div>
+          <div class="compose-panel" id="composePanel">
+            <div class="compose-modes" id="composeModes">
+              <button type="button" data-mode="avatar" title="头像：截取至肩膀位置">头像</button>
+              <button type="button" data-mode="half" class="on" title="半身像（默认）">半身像</button>
+              <button type="button" data-mode="full" title="全身像：完整不裁切">全身像</button>
+              <button type="button" data-mode="custom" title="使用下方截取比例">自定义</button>
+            </div>
+            <label class="compose-range">
+              <span>截取比例 <b id="composeRatioVal">50%</b></span>
+              <input type="range" id="composeRatio" min="0" max="100" step="1" value="50">
+            </label>
+            <div class="compose-hint">100% = 完整全身像；0% = 仅保留顶端。选择「自定义」后可拖动比例；头像模式截取至肩膀。</div>
+            <div class="compose-mirror">
+              <label><input type="checkbox" id="mirrorH"> 水平左右镜像</label>
+              <label><input type="checkbox" id="mirrorV"> 垂直上下镜像</label>
+            </div>
+            <div class="compose-preview"><canvas id="composeCanvas" width="180" height="180"></canvas></div>
           </div>
           <button class="act primary" id="btnSmart">智能匹配并生成</button>
           <button class="act secondary" id="btnPickChars">选择角色 / 服装</button>
@@ -3633,6 +3871,13 @@
     ui.optPlain = root.getElementById('optPlain');
     ui.optZoom = root.getElementById('optZoom');
     ui.optAutoRetry = root.getElementById('optAutoRetry');
+    ui.composePanel = root.getElementById('composePanel');
+    ui.composeModes = root.getElementById('composeModes');
+    ui.composeRatio = root.getElementById('composeRatio');
+    ui.composeRatioVal = root.getElementById('composeRatioVal');
+    ui.mirrorH = root.getElementById('mirrorH');
+    ui.mirrorV = root.getElementById('mirrorV');
+    ui.composeCanvas = root.getElementById('composeCanvas');
     ui.optOutW = root.getElementById('optOutW');
     ui.optOutH = root.getElementById('optOutH');
     ui.optTfX = root.getElementById('optTfX');
@@ -3661,6 +3906,12 @@
     if (typeof prefs.plain === 'boolean') ui.optPlain.checked = prefs.plain;
     if (typeof prefs.zoom === 'boolean') ui.optZoom.checked = prefs.zoom;
     if (typeof prefs.autoRetry === 'boolean') ui.optAutoRetry.checked = prefs.autoRetry;
+    if (['avatar', 'half', 'full', 'custom'].includes(prefs.composeMode)) composeMode = prefs.composeMode;
+    if (prefs.composeRatio !== undefined && Number.isFinite(Number(prefs.composeRatio))) {
+      ui.composeRatio.value = String(clamp(Number(prefs.composeRatio), 0, 100));
+    }
+    if (typeof prefs.mirrorH === 'boolean') ui.mirrorH.checked = prefs.mirrorH;
+    if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
     if (prefs.outW) ui.optOutW.value = prefs.outW;
     if (prefs.outH) ui.optOutH.value = prefs.outH;
     if (prefs.tfX !== undefined) ui.optTfX.value = prefs.tfX;
@@ -3668,6 +3919,9 @@
     if (prefs.tfS !== undefined) ui.optTfS.value = prefs.tfS;
     if (prefs.scope) ui.scopeSel.value = prefs.scope;
     syncSizePresets();
+    syncComposeUI();
+    syncComposePreviewSize();
+    scheduleComposePreview();
     if (Number.isFinite(prefs.x) && Number.isFinite(prefs.y)) {
       host.style.right = 'auto';
       host.style.bottom = 'auto';
@@ -3771,6 +4025,8 @@
         ui.optOutW.value = s;
         ui.optOutH.value = s;
         syncSizePresets();
+        syncComposePreviewSize();
+        scheduleComposePreview();
         savePrefs();
       });
     });
@@ -3805,9 +4061,47 @@
       root.getElementById('btnCollapse').textContent = ui.panel.classList.contains('collapsed') ? '+' : '–';
       savePrefs();
       // 展开后立即刷新一次状态（收起期间跳过了重树扫描）
-      if (!ui.panel.classList.contains('collapsed')) refreshStatus();
+      if (!ui.panel.classList.contains('collapsed')) {
+        refreshStatus();
+        scheduleComposePreview();
+      }
     });
     [ui.optZip, ui.optFast, ui.optDelay, ui.optPlain, ui.optZoom, ui.optAutoRetry, ui.optOutW, ui.optOutH, ui.optTfX, ui.optTfY, ui.optTfS, ui.scopeSel].forEach((el) => el.addEventListener('change', savePrefs));
+    [ui.optOutW, ui.optOutH].forEach((el) =>
+      el.addEventListener('change', () => {
+        syncSizePresets();
+        syncComposeUI();
+        syncComposePreviewSize();
+        scheduleComposePreview();
+      })
+    );
+    // 构图模式 / 自定义比例 / 镜像：即时生效并刷新预览
+    ui.composeModes.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (!ui.optZoom.checked) return;
+        composeMode = b.getAttribute('data-mode') || 'half';
+        syncComposeUI();
+        savePrefs();
+        scheduleComposePreview();
+      });
+    });
+    ui.composeRatio.addEventListener('input', () => {
+      if (ui.composeRatio.disabled) return;
+      composeMode = 'custom';
+      syncComposeUI();
+      scheduleComposePreview();
+    });
+    ui.composeRatio.addEventListener('change', savePrefs);
+    [ui.mirrorH, ui.mirrorV].forEach((el) =>
+      el.addEventListener('change', () => {
+        savePrefs();
+        scheduleComposePreview();
+      })
+    );
+    ui.optZoom.addEventListener('change', () => {
+      syncComposeUI();
+      scheduleComposePreview();
+    });
     [ui.optOutW, ui.optOutH].forEach((el) => el.addEventListener('change', syncSizePresets));
     // 自动重试开关：实时生效；开启时若存在上次遗留的未完成项，立即开始重试
     ui.optAutoRetry.addEventListener('change', () => {
