@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.3.1
+// @version      3.3.2
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1707,10 +1707,10 @@
 
   // 当前选中的动作/表情（下拉触发器文本即原始键名；空文本=未选=标准待机/默认表情）
   function motionSelectTrigger() {
-    return orderedSelectTriggers()[2] || null;
+    return findTriggerByLabel(/^(动作|动画)$/) || findTriggerByPlaceholder(/请选择.*(动作|动画)|(动作|动画)加载中/) || allSelectTriggers()[2] || null;
   }
   function exprSelectTrigger() {
-    return orderedSelectTriggers()[3] || null;
+    return findTriggerByLabel(/^表情$/) || findTriggerByPlaceholder(/请选择.*表情|表情加载中/) || allSelectTriggers()[3] || null;
   }
   function currentMotionName(state) {
     const t = motionSelectTrigger();
@@ -2074,24 +2074,90 @@
     await workerSleep(150);
   }
 
-  // 按 DOM 顺序定位控制面板下拉（GBP 与 OurNotes 结构一致）：
-  // [0]=角色 [1]=服装/模型 [2]=动作 [3]=表情，最后一个含“×”的是输出尺寸，需排除。
-  // 标签文本在页面上可能重复，故不用文本匹配，改用顺序更可靠。
-  function orderedSelectTriggers() {
-    return Array.from(document.querySelectorAll('button[role="combobox"][data-slot="select-trigger"]'))
-      .filter((b) => !/×/.test((b.textContent || '').trim()));
+  // 控制面板下拉分类定位：
+  // 站点每个下拉都位于 .control-group 中，并由独立 <label> 标注（角色 / 服装 / 模型 / 动作 / 表情）。
+  // 不再依赖 DOM 顺序或候选文本逐层筛选，直接按分类标签精确定位，避免角色与服装/模型混淆。
+  function allSelectTriggers() {
+    const all = Array.from(document.querySelectorAll('button[role="combobox"][data-slot="select-trigger"]'))
+      .filter((b) => !/×/.test((b.textContent || '').trim()))
+      // 排除弹窗 / 借用来源等浮层里的下拉，只保留主控制面板中的分类控件
+      .filter((b) => {
+        try {
+          return !b.closest('[role="dialog"], [data-radix-popper-content-wrapper], [role="menu"]');
+        } catch {
+          return true;
+        }
+      });
+    // 优先当前可见面板中的下拉，跳过隐藏图层/折叠面板中的同名控件；
+    // 若面板整体不可见（例如响应式隐藏），回退到全部控件，避免完全找不到。
+    let visible = [];
+    try {
+      visible = all.filter((b) => !!(b.offsetWidth || b.offsetHeight || b.getClientRects().length));
+    } catch {
+      visible = [];
+    }
+    return visible.length ? visible : all;
+  }
+
+  // 读取下拉所属控制组的分类标签
+  function triggerLabel(trigger) {
+    try {
+      const group = trigger.closest('.control-group');
+      if (group) {
+        for (const l of Array.from(group.querySelectorAll('label'))) {
+          const t = (l.textContent || '').trim();
+          if (t) return t;
+        }
+      }
+      const row = trigger.parentElement;
+      const prev = row && row.previousElementSibling;
+      if (prev) {
+        const t = (prev.textContent || '').trim();
+        if (t && t.length <= 12) return t;
+      }
+    } catch {
+      /* 忽略 */
+    }
+    return '';
+  }
+
+  function findTriggerByLabel(re) {
+    return allSelectTriggers().find((t) => re.test(triggerLabel(t))) || null;
+  }
+
+  function findTriggerByPlaceholder(re) {
+    return allSelectTriggers().find((t) => re.test((t.textContent || '').trim())) || null;
   }
 
   function charSelectTrigger() {
-    return orderedSelectTriggers()[0] || null;
+    // 角色主体模型：只认「角色」分类
+    return (
+      findTriggerByLabel(/^角色$/) ||
+      findTriggerByPlaceholder(/请选择.*角色|角色加载中|Our Notes 角色/) ||
+      null
+    );
   }
+
   function costumeSelectTrigger() {
-    return orderedSelectTriggers()[1] || null;
+    // 服装/配饰模型：GBP 为「服装」，Our Notes / Spine 为「模型」
+    return (
+      findTriggerByLabel(/^(服装|模型)$/) ||
+      findTriggerByPlaceholder(/请选择.*(服装|模型)|(服装|模型)加载中|未找到.*(服装|模型)/) ||
+      null
+    );
   }
 
   // 打开下拉并等待选项真正渲染，避免固定 400ms 抓到空列表
   // 定位当前下拉对应的选项容器：优先用 aria-controls（Radix Select 会在 trigger 上标记），
-  // 避免把页面其它（未关闭）下拉的选项误读进来——这是"读错列表"的根因。
+  // 避免把页面其它（未关闭）下拉的选项误读进来——这是"角色/服装读串"的根因。
+  function triggerExpanded(trigger) {
+    try {
+      return trigger.getAttribute('aria-expanded') === 'true';
+    } catch {
+      return false;
+    }
+  }
+
   function dropdownRoot(trigger) {
     if (!trigger) return document;
     const cid = trigger.getAttribute && trigger.getAttribute('aria-controls');
@@ -2103,16 +2169,26 @@
         /* 忽略 */
       }
     }
-    const lb = document.querySelector('[role="listbox"]');
-    return lb || document;
+    // 没有 aria-controls 时，只有该触发器自己展开才读取最新渲染的 listbox；
+    // 否则返回空根，绝不回退去读页面上其它下拉的列表。
+    if (triggerExpanded(trigger)) {
+      const lists = Array.from(document.querySelectorAll('[role="listbox"]'));
+      if (lists.length) return lists[lists.length - 1];
+    }
+    return document;
   }
 
   async function openDropdown(trigger, waitMs = 2500) {
     if (!trigger) return { opts: [], root: document };
-    // 下拉可能已经展开（后台切换时点击常丢失）：直接复用已有选项，避免"点一下反而关掉"
+    // 仅当"当前触发器自己展开"时才复用已有选项；别的下拉展开时绝不复用
     let root = dropdownRoot(trigger);
-    let opts = Array.from(root.querySelectorAll('[role="option"]'));
+    let opts = triggerExpanded(trigger) && root !== document ? Array.from(root.querySelectorAll('[role="option"]')) : [];
     if (opts.length) return { opts, root };
+    // 先关闭其它可能展开的下拉，避免读到角色/模型等其它列表
+    if (!triggerExpanded(trigger)) {
+      closeDropdown();
+      await workerSleep(120);
+    }
     // 触发按钮可能在视口外：先滚动到可见，避免点空
     try {
       await scrollIntoViewSafe(trigger, 1000);
@@ -2123,18 +2199,20 @@
     // 后台标签页渲染更慢，等待窗口放宽
     const deadline = Date.now() + (document.hidden ? Math.max(waitMs, 4000) : waitMs);
     while (Date.now() < deadline) {
-      opts = Array.from(root.querySelectorAll('[role="option"]'));
+      root = dropdownRoot(trigger);
+      const expanded = triggerExpanded(trigger);
+      opts = expanded && root !== document ? Array.from(root.querySelectorAll('[role="option"]')) : [];
       if (opts.length) break;
-      // aria-controls 的容器可能尚未渲染：退回全局查找一次
-      if (root === document) {
-        opts = Array.from(document.querySelectorAll('[role="option"]'));
+      // 极少数 Radix 版本不写 aria-expanded：aria-controls 容器已有选项时也接受
+      if (!expanded && root !== document && trigger.getAttribute('aria-controls')) {
+        opts = Array.from(root.querySelectorAll('[role="option"]'));
         if (opts.length) break;
       }
-      root = dropdownRoot(trigger);
       await workerSleep(120);
     }
-    if (!opts.length && root !== document) {
-      opts = Array.from(root.querySelectorAll('[role="option"]'));
+    if (!opts.length) {
+      root = dropdownRoot(trigger);
+      opts = triggerExpanded(trigger) && root !== document ? Array.from(root.querySelectorAll('[role="option"]')) : [];
     }
     return { opts, root };
   }
@@ -2252,7 +2330,8 @@
   async function readOptionsUnlocked(trigger, opts = {}) {
     if (!trigger) return [];
     const { root } = await openDropdown(trigger);
-    const texts = await collectOptionTexts(opts.maxMs || 3000, root);
+    // 未成功定位到该触发器自己的列表时直接返回空，绝不读取页面上的其它下拉
+    const texts = root === document ? [] : await collectOptionTexts(opts.maxMs || 3000, root);
     closeDropdown();
     await workerSleep(160);
     return texts;
@@ -2262,9 +2341,11 @@
   async function selectOptionUnlocked(trigger, text, opts = {}) {
     const tries = Math.max(1, opts.tries || 1);
     for (let i = 0; i < tries; i++) {
+      // 已经是目标名称：直接成功，避免重复打开下拉、也避免从其它候选列表中绕行查找
+      if ((trigger.textContent || '').trim() === text) return;
       const { opts: list, root } = await openDropdown(trigger, opts.waitMs || 2500);
       let opt = list.find((o) => optionText(o) === text);
-      if (!opt) {
+      if (!opt && root !== document) {
         await collectOptionTexts(2000, root);
         opt = Array.from(root.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
       }
@@ -2488,19 +2569,29 @@
     try {
       const charTrigger = charSelectTrigger();
       if (!charTrigger) throw Error('未找到角色下拉框');
+      // 角色主体模型名称集合：用于识别"服装/模型下拉"是否误读成了角色列表
+      const knownChars = new Set((ui.pkPick.chars || []).map((x) => x.name));
       await selectDropdownOption(charTrigger, c.name, { tries: 3 });
-      // 服装列表随角色异步加载：多轮读取，直到拿到非空结果
+      // 服装列表随角色异步加载：多轮读取，直到拿到非空且不混入角色名的结果
       let list = [];
-      for (let attempt = 0; attempt < 3 && !list.length; attempt++) {
+      let sawPollution = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt) await workerSleep(700);
         const costTrigger = costumeSelectTrigger();
-        list = costTrigger ? await readDropdownOptions(costTrigger, { maxMs: 6000 }) : [];
-        // 兜底：若读到的"服装"里混入了当前角色名，说明读错了下拉，剔除并视为无效重读
-        const polluted = list.filter((n) => n === c.name).length;
-        if (polluted) {
-          logWarn(`角色「${c.name}」的服装列表疑似读错（混入角色名），已剔除 ${polluted} 项`);
-          list = list.filter((n) => n !== c.name);
+        if (!costTrigger) continue;
+        let raw = await readDropdownOptions(costTrigger, { maxMs: 6000 });
+        const polluted = raw.filter((n) => knownChars.has(n));
+        if (polluted.length) {
+          sawPollution = true;
+          logWarn(`角色「${c.name}」的服装列表混入 ${polluted.length} 个角色名（疑似读错下拉），已剔除`);
+          raw = raw.filter((n) => !knownChars.has(n));
         }
+        list = raw;
+        if (list.length) break;
+      }
+      if (!list.length && sawPollution) {
+        // 读到的全是角色名：说明定位到了错误的列表，提示用户重试而不是缓存成"无服装"
+        throw Error('服装/模型列表混入角色名（疑似读错下拉）');
       }
       c.costumes = [...new Set(list)].map((n) => ({ name: n, checked: c.checked }));
       if (c.costumes.length) logInfo(`角色「${c.name}」读取到 ${c.costumes.length} 套服装`);
@@ -2789,6 +2880,18 @@
         return f;
       };
       let costumeAdded = zipFileCount(zip); // ZIP 内图片总数（用于归类校验；重试时为含旧图的总数）
+      // 角色主体模型名称集合：严格区分角色列表与服装/模型列表，防止两类读串
+      const knownCharNames = new Set((ui.pkPick.chars || []).map((x) => x.name));
+      if (!knownCharNames.size) {
+        try {
+          const ctForNames = charSelectTrigger();
+          if (ctForNames) {
+            for (const n of await readDropdownOptions(ctForNames, { maxMs: 4000 })) knownCharNames.add(n);
+          }
+        } catch {
+          /* 忽略 */
+        }
+      }
 
       for (const c of pending) {
         await pauseGate(signal);
@@ -2806,26 +2909,39 @@
             await selectDropdownOption(charTrig, c.name, { tries: 3 });
             await workerSleep(600);
           }
-          // 已展开并加载过：用勾选结果；否则重新读取（多轮重试），避免加载未完成就误判为空
+          // 已展开并加载过：用勾选结果；若缓存列表混入角色名，视为读取异常并重新读取
+          let sawCostumePollution = false;
           if (c.costumes && c.costumes.length) {
-            costumes = c.costumes.filter((x) => x.checked).map((x) => x.name);
-          } else {
-            for (let attempt = 0; attempt < 3 && !costumes.length; attempt++) {
+            const selected = c.costumes.filter((x) => x.checked).map((x) => x.name);
+            const pollutedCached = [...new Set(selected)].filter((n) => knownCharNames.has(n));
+            if (pollutedCached.length) {
+              sawCostumePollution = true;
+              logWarn(`角色「${c.name}」缓存的服装列表混入 ${pollutedCached.length} 个角色名（疑似读错下拉），改为重新读取`);
+            } else {
+              costumes = selected;
+            }
+          }
+          if (!costumes.length) {
+            for (let attempt = 0; attempt < 3; attempt++) {
               if (attempt) await workerSleep(800);
-              const ct = costumeSelectTrigger();
-              costumes = ct ? await readDropdownOptions(ct, { maxMs: 6000 }) : [];
-              // 兜底：剔除读错下拉混入的角色名
-              const polluted = costumes.filter((n) => n === c.name).length;
-              if (polluted) {
-                logWarn(`角色「${c.name}」的服装列表疑似读错（混入角色名），已剔除 ${polluted} 项`);
-                costumes = costumes.filter((n) => n !== c.name);
+              const ct = costumeSelectTrigger() || costTrigger;
+              let raw = ct ? await readDropdownOptions(ct, { maxMs: 6000 }) : [];
+              // 严格剔除角色名：服装/模型列表里不应出现角色主体名称
+              const polluted = raw.filter((n) => knownCharNames.has(n));
+              if (polluted.length) {
+                sawCostumePollution = true;
+                logWarn(`角色「${c.name}」的服装列表混入 ${polluted.length} 个角色名（疑似读错下拉），已剔除`);
+                raw = raw.filter((n) => !knownCharNames.has(n));
               }
+              costumes = raw;
+              if (costumes.length) break;
             }
           }
           costumes = [...new Set(costumes)];
           if (!costumes.length) {
             logWarn(`角色「${c.name}」没有可截取的服装，已跳过`);
-            failed.push({ char: c.name, costume: null, msg: '未发现服装', kind: 'fail', retryable: true, wanted: null });
+            const msg = sawCostumePollution ? '服装列表混入角色名（疑似读错下拉）' : '未发现服装';
+            failed.push({ char: c.name, costume: null, msg, kind: 'fail', retryable: true, wanted: null });
             setRunResult(failed, skipped);
             continue;
           }
@@ -2873,7 +2989,7 @@
             }, 2000);
             let costumeFiles = 0; // 本套服装已生成图片数（供跳过判定使用）
             try {
-              const ctNow = costumeSelectTrigger();
+              const ctNow = costumeSelectTrigger() || costTrigger;
               // 已经是目标服装时不再重复点选，避免打断仍在进行的加载（后台尤其明显）
               const curCostTxt = (ctNow?.textContent || '').trim();
               const costAlready =
