@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.9.0
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览按输出尺寸等比渲染、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.10.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览实时跟随参数变化并与导出共用同一渲染管线（常规尺寸像素一致）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -611,11 +611,15 @@
   // 测量人物整体轮廓外接框 + 头部度量（扫描 120px，返回源画布像素坐标）。
   // headW/headCx 取顶部 30% 高度区间内的最大行宽及其中心，近似发+脸的轮廓；
   // 同时保留逐行左右边界，供头像肩线与按比例截取时计算取景宽度。
+  let measureCanvas = null;
   function measureHeadRect(view) {
     const sw = 120;
-    const c = document.createElement('canvas');
-    c.width = sw;
-    c.height = sw;
+    if (!measureCanvas) {
+      measureCanvas = document.createElement('canvas');
+      measureCanvas.width = sw;
+      measureCanvas.height = sw;
+    }
+    const c = measureCanvas;
     const g = c.getContext('2d', { willReadFrequently: true });
     if (!g) return null;
     g.clearRect(0, 0, sw, sw);
@@ -695,7 +699,6 @@
   const FULL_FILL = 0.97;
   const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
-  let composePreviewTimer = null;
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
   function cropWindowBounds(sil, topY, bottomY) {
@@ -722,7 +725,8 @@
     const top = sil.top;
     const fullH = Math.max(1, sil.bottom - top);
     const r = clamp(Number(ratio) / 100, 0, 1);
-    let cropH = Math.max(1, fullH * r);
+    // 最小截取 2% 身高：避免 0% 时只截到 1px 透明边缘，导致预览出现空白画面
+    let cropH = Math.max(2, fullH * Math.max(r, 0.02));
     // 先按身高比例确定截取高度，再由输出宽高比反推截取宽度并铺满画面
     let s = clamp((H * (1 - TOP_MARGIN)) / cropH, 0.02, 32);
     let srcW = W / s;
@@ -791,6 +795,10 @@
     if (mode === 'full') {
       return frameFull(vw, vh, sil, W, H);
     }
+    // 自定义 100% 与全身像完全一致，避免两种模式在同一比例下出现位置/尺寸偏差
+    if (mode === 'custom' && Number(ratio) >= 100) {
+      return frameFull(vw, vh, sil, W, H);
+    }
     const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
     if (!layout) return null;
     const s = layout.s;
@@ -824,7 +832,20 @@
     return true;
   }
 
-  // 高质量带裁切缩放：把 src 的矩形绘制到 ctx 目标矩形；缩小时分步降采样避免锯齿/模糊
+  // 高质量带裁切缩放：把 src 的矩形绘制到 ctx 目标矩形；缩小时分步降采样避免锯齿/模糊。
+  // 中间画布复用，避免连续预览时反复创建 canvas 造成 GC 抖动。
+  const blitScratch = [];
+  function scratchCanvas(index, w, h) {
+    let c = blitScratch[index];
+    if (!c) {
+      c = document.createElement('canvas');
+      blitScratch[index] = c;
+    }
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+    return c;
+  }
+
   function blitHigh(ctx, src, sx, sy, sw, sh, dx, dy, dw, dh) {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -834,14 +855,14 @@
       let cy = sy;
       let cw = sw;
       let ch = sh;
+      let step = 0;
       while (cw * 0.5 >= dw && ch * 0.5 >= dh && cw > 8 && ch > 8) {
         const nw = Math.max(Math.round(dw), Math.floor(cw / 2));
         const nh = Math.max(Math.round(dh), Math.floor(ch / 2));
-        const c = document.createElement('canvas');
-        c.width = nw;
-        c.height = nh;
+        const c = scratchCanvas(step % 2, nw, nh);
         const g = c.getContext('2d');
         if (!g) break;
+        g.clearRect(0, 0, nw, nh);
         g.imageSmoothingEnabled = true;
         g.imageSmoothingQuality = 'high';
         g.drawImage(cur, cx, cy, cw, ch, 0, 0, nw, nh);
@@ -850,11 +871,30 @@
         cy = 0;
         cw = nw;
         ch = nh;
+        step++;
       }
       ctx.drawImage(cur, cx, cy, cw, ch, dx, dy, dw, dh);
     } else {
       ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
     }
+  }
+
+  // 统一渲染管线：预览与最终导出共用同一套背景、镜像、取景与缩放逻辑
+  function renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, bgValue) {
+    if (!ctx || !view || !(W > 0) || !(H > 0)) return null;
+    ctx.clearRect(0, 0, W, H);
+    try {
+      paintBackground(ctx, W, H, bgValue);
+    } catch {
+      /* 忽略 */
+    }
+    const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio);
+    if (!draw) return null;
+    ctx.save();
+    applyMirror(ctx, W, H);
+    blitHigh(ctx, view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
+    ctx.restore();
+    return draw;
   }
 
   // 强制按当前状态重绘一帧：后台标签页 rAF 暂停时，确保画布拿到最新画面
@@ -982,49 +1022,55 @@
     }
   }
 
-  // 预览画布尺寸：严格保持与输出相同的宽高比，按屏幕高度选择最大边长。
-  // 画布背板按设备像素比放大，预览更清晰；CSS 尺寸决定布局，避免被拉伸变形。
-  let composePreview = { w: 120, h: 120, dprX: 1, dprY: 1 };
+  // 预览画布：渲染分辨率与输出尺寸一致（上限 512），保证预览与最终图像素对齐；
+  // 显示尺寸按屏幕高度与面板宽度自适应，宽高比严格保持不变。
+  const PREVIEW_RENDER_MAX = 512;
+  let composePreview = { w: 250, h: 250, cssW: 150, cssH: 150 };
+  let composePreviewRaf = 0;
 
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
-    const max = window.innerHeight >= 900 ? 210 : window.innerHeight >= 800 ? 185 : 150;
+    const renderScale = Math.min(1, PREVIEW_RENDER_MAX / Math.max(1, w, h));
+    const bw = Math.max(1, Math.round(w * renderScale));
+    const bh = Math.max(1, Math.round(h * renderScale));
+    const maxCss = window.innerHeight >= 900 ? 210 : window.innerHeight >= 800 ? 185 : 150;
     const box = ui.composeCanvas.parentElement;
     const availW = Math.max(80, ((box && box.clientWidth) || 276) - 10);
-    const scale = Math.min(availW / Math.max(1, w), max / Math.max(1, h));
-    const cw = Math.max(1, Math.round(w * scale));
-    const ch = Math.max(1, Math.round(h * scale));
-    const ratio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    const bw = Math.max(1, Math.round(cw * ratio));
-    const bh = Math.max(1, Math.round(ch * ratio));
+    const cssScale = Math.min(availW / Math.max(1, w), maxCss / Math.max(1, h), 1);
+    const cw = Math.max(1, Math.round(w * cssScale));
+    const ch = Math.max(1, Math.round(h * cssScale));
     if (ui.composeCanvas.width !== bw) ui.composeCanvas.width = bw;
     if (ui.composeCanvas.height !== bh) ui.composeCanvas.height = bh;
-    ui.composeCanvas.style.width = `${cw}px`;
-    ui.composeCanvas.style.height = `${ch}px`;
-    composePreview = { w: cw, h: ch, dprX: bw / cw, dprY: bh / ch };
+    if (ui.composeCanvas.style.width !== cw + 'px') ui.composeCanvas.style.width = cw + 'px';
+    if (ui.composeCanvas.style.height !== ch + 'px') ui.composeCanvas.style.height = ch + 'px';
+    composePreview = { w: bw, h: bh, cssW: cw, cssH: ch };
   }
 
+  // 预览调度：requestAnimationFrame 合帧，天然节流到显示器刷新率；
+  // 连续拖动时每帧最多渲染一次，且始终使用最新参数，避免重复渲染与卡顿。
   function scheduleComposePreview() {
-    if (composePreviewTimer) return;
-    composePreviewTimer = setTimeout(() => {
-      composePreviewTimer = null;
+    if (composePreviewRaf) return;
+    const raf = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : (cb) => setTimeout(cb, 16);
+    composePreviewRaf = raf(() => {
+      composePreviewRaf = 0;
       drawComposePreview();
-    }, 60);
+    });
   }
 
-  // 实时构图预览：与截图共用 buildFrameDraw / applyMirror，严格按输出宽高比渲染
+  // 实时构图预览：与截图共用 renderFrameTo（背景 / 镜像 / 取景 / 缩放完全一致）
   function drawComposePreview() {
     if (!ui.composeCanvas) return;
     syncComposePreviewSize();
-    const { w: W, h: H, dprX, dprY } = composePreview;
+    const { w: W, h: H, cssW } = composePreview;
     const ctx = ui.composeCanvas.getContext('2d');
     if (!ctx) return;
-    ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, W, H);
+    const fontPx = Math.max(9, Math.round((11 * W) / Math.max(1, cssW)));
     const centerText = (text) => {
       ctx.fillStyle = 'rgba(127,127,127,.75)';
-      ctx.font = '11px sans-serif';
+      ctx.font = `${fontPx}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       try {
@@ -1043,19 +1089,8 @@
     try {
       if (fit) forceRender(app);
       const sil = measureHeadRect(view);
-      const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue());
+      const draw = renderFrameTo(ctx, view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
-      try {
-        paintBackground(ctx, W, H, state.backgroundColor);
-      } catch {
-        /* 忽略 */
-      }
-      ctx.save();
-      applyMirror(ctx, W, H);
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
-      ctx.restore();
     } finally {
       if (fit) {
         fit();
@@ -1097,21 +1132,13 @@
       out.height = H;
       const ctx = out.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
-      ctx.clearRect(0, 0, W, H);
-      paintBackground(ctx, W, H, state.backgroundColor);
 
       const vw = view.width || app.renderer.width || 400;
       const vh = view.height || app.renderer.height || 400;
       if (vw <= 0 || vh <= 0) return null;
 
       const sil = autoZoom ? measureHeadRect(view) : null;
-      const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio);
-      if (draw) {
-        ctx.save();
-        applyMirror(ctx, W, H);
-        blitHigh(ctx, view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
-        ctx.restore();
-      }
+      renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, state.backgroundColor);
 
       restoreFit();
       return await new Promise((resolve) => {
@@ -5049,6 +5076,36 @@
     marker.style.display = 'none';
     ui.host.appendChild(marker);
     refreshStatus();
+    // 站点「变换」面板（X/Y/缩放）变化时即时刷新构图预览：
+    // 插件不再提供自己的 XY/缩放控件，但预览需要反映站点当前视图（主要影响自定义模式）。
+    const inSiteTransform = (el) => {
+      let n = el;
+      for (let i = 0; i < 5 && n; i++, n = n.parentElement) {
+        try {
+          if (n.querySelector && n.querySelector('span[title="X 轴偏移"], span[title="Y 轴偏移"], span[title="缩放"]')) return true;
+        } catch {
+          /* 忽略 */
+        }
+      }
+      return false;
+    };
+    document.addEventListener(
+      'input',
+      (ev) => {
+        const el = ev.target;
+        if (!el || el.tagName !== 'INPUT' || !inSiteTransform(el)) return;
+        scheduleComposePreview();
+      },
+      true
+    );
+    document.addEventListener(
+      'click',
+      (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button[title^="重置为"]') : null;
+        if (btn && inSiteTransform(btn)) scheduleComposePreview();
+      },
+      true
+    );
     // 降低轮询频率，并在浏览器空闲时再扫描，避免页面打开时与站点渲染抢主线程
     const tickRefresh = () => {
       if (document.hidden) return;
