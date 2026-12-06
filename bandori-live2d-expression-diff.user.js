@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.7.2
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.8.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、构图预览按输出尺寸等比渲染、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -748,57 +748,57 @@
   // 头像 / 半身：按头宽比例取景，头顶贴顶部留白，头部水平居中。
   // 直接按"头宽占画面多少"反推缩放，取景窗口高度自然等于画面高度，
   // 这样头像会截到胸口、半身会截到腰胯，与参考图一致。
-  function frameFromHead(vw, vh, sil, W, H, headFrac, topFrac, tf) {
+  function frameFromHead(vw, vh, sil, W, H, headFrac, topFrac) {
     if (!sil || !sil.headW) return null;
     const base = Math.min(W, H);
-    const s = clamp((base * headFrac) / sil.headW, 0.02, 32) * tf.sc;
-    const dx = W / 2 - s * sil.headCx + tf.dx;
-    const dy = H * topFrac - s * sil.top + tf.dy;
+    const s = clamp((base * headFrac) / sil.headW, 0.02, 32);
+    const dx = W / 2 - s * sil.headCx;
+    const dy = H * topFrac - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
 
   // 全身：按头顶→脚底的高度占画面 97% 取景，身体水平居中，完整保留人物。
   // 人物较宽（如张开手臂）时以宽度为准缩小，保证全身不被左右裁切。
-  function frameFull(vw, vh, sil, W, H, tf) {
+  function frameFull(vw, vh, sil, W, H) {
     if (!sil || !(sil.h > 0)) return null;
     const fitH = (H * FULL_FILL) / sil.h;
     const fitW = (W * 0.98) / Math.max(1, sil.w);
-    const s = clamp(Math.min(fitH, fitW), 0.02, 32) * tf.sc;
+    const s = clamp(Math.min(fitH, fitW), 0.02, 32);
     const cx = (sil.left + sil.right) / 2;
-    const dx = W / 2 - s * cx + tf.dx;
-    const dy = H * TOP_MARGIN - s * sil.top + tf.dy;
+    const dx = W / 2 - s * cx;
+    const dy = H * TOP_MARGIN - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
 
   // 统一生成一帧的绘制参数；autoZoom 关闭时退化为整幅适配
-  function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf) {
+  function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio) {
     if (!view || vw <= 0 || vh <= 0) return null;
     if (!ui.optZoom || !ui.optZoom.checked) {
-      const fit = Math.min(W / vw, H / vh) * tf.sc;
+      const fit = Math.min(W / vw, H / vh);
       const dw = vw * fit;
       const dh = vh * fit;
-      return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2 + tf.dx, dy: (H - dh) / 2 + tf.dy, dw, dh };
+      return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
     }
     // 半身像（默认，参考图二）：头宽约占画面 53.6%
     if (!mode || mode === 'half') {
-      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HALF_TOP_MARGIN, tf);
+      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HALF_TOP_MARGIN);
     }
     // 头像（参考图一）：头宽约占画面 69.5%
     if (mode === 'avatar') {
-      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, TOP_MARGIN, tf);
+      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, TOP_MARGIN);
     }
     // 全身像（参考图三）：人物完整保留，高度约占画面 97%
     if (mode === 'full') {
-      return frameFull(vw, vh, sil, W, H, tf);
+      return frameFull(vw, vh, sil, W, H);
     }
     const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
     if (!layout) return null;
-    const s = layout.s * tf.sc;
+    const s = layout.s;
     const dw = layout.srcW * s;
     const dh = layout.srcH * s;
     // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
-    const dx = (W - dw) / 2 + tf.dx;
-    const dy = H * TOP_MARGIN + tf.dy;
+    const dx = (W - dw) / 2;
+    const dy = H * TOP_MARGIN;
     return { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx, dy, dw, dh };
   }
 
@@ -902,272 +902,8 @@
     }
   }
 
-  // 自定义画面微调：在自动构图基础上叠加像素偏移与百分比缩放
-  function getTransform() {
-    const num = (el, def) => {
-      const v = parseFloat(el && el.value);
-      return Number.isFinite(v) ? v : def;
-    };
-    return {
-      dx: clamp(num(ui.optTfX, 0), -4096, 4096),
-      dy: clamp(num(ui.optTfY, 0), -4096, 4096),
-      sc: clamp(num(ui.optTfS, 100) / 100, 0.1, 4),
-    };
-  }
-
-  /* ================== 与站点「变换」面板双向同步 ================== */
-  // 站点控件由 React 受控渲染，没有稳定 id，只能通过
-  // span[title="X 轴偏移" / "Y 轴偏移" / "缩放"] 定位所在行；
-  // 写入时使用原生 value setter + input/change 事件，保证 React 状态同步更新。
-  const TF_KEYS = ['x', 'y', 'scale'];
-  const TF_TITLES = { x: 'X 轴偏移', y: 'Y 轴偏移', scale: '缩放' };
-  const tfSync = {
-    panel: null,
-    onInput: null,
-    onClick: null,
-    bootstrapped: false, // 页面生命周期内是否已完成首次连接
-    dirty: new Map(), // 站点面板暂时不可用时，先记下待写入的键和值
-  };
-  let tfSyncedFlag = false; // 是否已与站点同步过（用于恢复上次保存的微调值）
-  let tfSaveTimer = null;
-
-  function tfNumber(v, def) {
-    return Number.isFinite(v) ? v : def;
-  }
-
-  function tfInputs(key) {
-    return key === 'scale' ? ui.optTfS : key === 'y' ? ui.optTfY : ui.optTfX;
-  }
-
-  function tfLocalValue(key) {
-    const el = tfInputs(key);
-    const v = parseFloat(el && el.value);
-    if (!Number.isFinite(v)) return key === 'scale' ? 100 : 0;
-    return v;
-  }
-
-  function tfSiteValue(key, local) {
-    return key === 'scale' ? local / 100 : local;
-  }
-
-  function tfLocalFromSite(key, site) {
-    return key === 'scale' ? Math.round(site * 100) : site;
-  }
-
-  function tfLabel(root, title) {
-    return Array.from(root.querySelectorAll('span[title]')).find((s) => s.getAttribute('title') === title) || null;
-  }
-
-  function tfRowFromLabel(label) {
-    const root = label && label.parentElement && label.parentElement.parentElement;
-    if (!root) return null;
-    const num = root.querySelector('input[type="number"]');
-    const range = root.querySelector('input[type="range"]');
-    if (!num || !range) return null;
-    return { root, num, range, reset: root.querySelector('button[title^="重置为"]') };
-  }
-
-  function transformRowsIn(panel) {
-    if (!panel) return null;
-    const xLabel = tfLabel(panel, TF_TITLES.x);
-    const yLabel = tfLabel(panel, TF_TITLES.y);
-    const sLabel = tfLabel(panel, TF_TITLES.scale);
-    if (!xLabel || !yLabel || !sLabel) return null;
-    const rows = { x: tfRowFromLabel(xLabel), y: tfRowFromLabel(yLabel), scale: tfRowFromLabel(sLabel) };
-    return rows.x && rows.y && rows.scale ? rows : null;
-  }
-
-  function findSiteTransformPanel() {
-    // 优先复用已缓存的宿主，避免每 250ms 全文档扫描
-    if (tfSync.panel && tfSync.panel.isConnected) {
-      const cachedRows = transformRowsIn(tfSync.panel);
-      if (cachedRows) return { panel: tfSync.panel, rows: cachedRows };
-    }
-    const labels = Array.from(document.querySelectorAll('span[title="X 轴偏移"]'));
-    const visible = labels.find((s) => s.offsetParent !== null);
-    const ordered = visible ? [visible, ...labels.filter((s) => s !== visible)] : labels;
-    for (const xLabel of ordered) {
-      const panel = xLabel.parentElement && xLabel.parentElement.parentElement && xLabel.parentElement.parentElement.parentElement;
-      const rows = transformRowsIn(panel);
-      if (rows) return { panel, rows };
-    }
-    return null;
-  }
-
-  function readSiteTransform() {
-    const found = findSiteTransformPanel();
-    if (!found) return null;
-    const read = (key) => {
-      const row = found.rows[key];
-      const raw = parseFloat(row.num.value);
-      const valid = Number.isFinite(raw);
-      const min = tfNumber(parseFloat(row.num.min), key === 'scale' ? 0.3 : -400);
-      const max = tfNumber(parseFloat(row.num.max), key === 'scale' ? 3 : 400);
-      const step = Math.max(0.001, tfNumber(parseFloat(row.num.step), key === 'scale' ? 0.05 : 5));
-      const disabled = !!row.num.disabled || /\bpointer-events-none\b/.test(String(row.root.className || ''));
-      return { value: valid ? raw : key === 'scale' ? 1 : 0, valid, min, max, step, disabled };
-    };
-    return { panel: found.panel, rows: found.rows, x: read('x'), y: read('y'), scale: read('scale') };
-  }
-
-  // 用原生 setter 写值，绕过 React 的 value tracker，再派发 input/change 触发 onChange
-  function setNativeInputValue(el, value) {
-    if (!el) return;
-    const str = String(value);
-    if (el.value === str) return;
-    try {
-      let proto = Object.getPrototypeOf(el);
-      let desc = null;
-      while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, 'value'))) proto = Object.getPrototypeOf(proto);
-      if (desc && typeof desc.set === 'function') desc.set.call(el, str);
-      else el.value = str;
-    } catch {
-      try {
-        el.value = str;
-      } catch {
-        return;
-      }
-    }
-    try {
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    } catch {
-      /* 忽略 */
-    }
-  }
-
-  function snapTfValue(v, min, step) {
-    if (!(step > 0)) return v;
-    return min + Math.round((v - min) / step) * step;
-  }
-
-  function tfSetLocal(key, value) {
-    const el = tfInputs(key);
-    if (!el) return false;
-    if (document.activeElement === el) return false; // 用户正在输入时不打断
-    if (tfSync.dirty.has(key)) return false; // 本地还有未写入站点的改动，优先保留
-    const str = String(value);
-    if (el.value === str) return false;
-    el.value = str;
-    return true;
-  }
-
-  function tfScheduleSave() {
-    if (tfSaveTimer) return;
-    tfSaveTimer = setTimeout(() => {
-      tfSaveTimer = null;
-      savePrefs();
-    }, 180);
-  }
-
-  // 站点 → 脚本：读取三个控件的当前值并写回「微调」
-  function pullTransformFromSite() {
-    const t = readSiteTransform();
-    if (!t) return false;
-    let changed = false;
-    if (t.x.valid) changed = tfSetLocal('x', t.x.value) || changed;
-    if (t.y.valid) changed = tfSetLocal('y', t.y.value) || changed;
-    if (t.scale.valid) changed = tfSetLocal('scale', tfLocalFromSite('scale', t.scale.value)) || changed;
-    if (changed) {
-      tfSyncedFlag = true;
-      tfScheduleSave();
-      scheduleComposePreview();
-    }
-    return true;
-  }
-
-  // 脚本 → 站点：把「微调」当前值写入站点控件
-  function applyLocalTransformToSite(key, hard) {
-    const t = readSiteTransform();
-    if (!t) return false;
-    const row = t.rows[key];
-    const spec = t[key];
-    if (!row || !spec) return false;
-    if (spec.disabled) return false; // 站点批量生成中会禁用控件，保留 dirty 状态，结束后自动补写
-    const pending = tfSync.dirty.get(key);
-    const local = pending !== undefined ? parseFloat(pending) : tfLocalValue(key);
-    if (!Number.isFinite(local)) return false;
-    const raw = tfSiteValue(key, local);
-    if (!hard && (raw < spec.min || raw > spec.max)) return false; // 输入过程中先不夹取，避免打断输入
-    let v = clamp(raw, spec.min, spec.max);
-    if (hard) v = snapTfValue(v, spec.min, spec.step);
-    v = Number(v.toFixed(4));
-    setNativeInputValue(row.num, v);
-    setNativeInputValue(row.range, v);
-    tfSync.dirty.delete(key);
-    return true;
-  }
-
-  function bindSiteTfPanel(found) {
-    if (tfSync.panel === found.panel) return;
-    if (tfSync.panel) {
-      tfSync.panel.removeEventListener('input', tfSync.onInput, true);
-      tfSync.panel.removeEventListener('change', tfSync.onInput, true);
-      tfSync.panel.removeEventListener('click', tfSync.onClick, true);
-    }
-    const onInput = () => {
-      tfSyncedFlag = true;
-      pullTransformFromSite();
-      tfScheduleSave();
-    };
-    const onClick = (ev) => {
-      const target = ev.target;
-      const btn = target && typeof target.closest === 'function' ? target.closest('button[title^="重置为"]') : null;
-      if (!btn) return;
-      tfSyncedFlag = true;
-      setTimeout(() => {
-        pullTransformFromSite();
-        tfScheduleSave();
-      }, 0);
-    };
-    found.panel.addEventListener('input', onInput, true);
-    found.panel.addEventListener('change', onInput, true);
-    found.panel.addEventListener('click', onClick, true);
-    tfSync.panel = found.panel;
-    tfSync.onInput = onInput;
-    tfSync.onClick = onClick;
-  }
-
-  // 轮询兜底：模型切换、重置按钮等不经过输入事件的状态变化也能同步
-  function refreshTransformSync() {
-    const found = findSiteTransformPanel();
-    if (!found) return;
-    bindSiteTfPanel(found);
-    const t = readSiteTransform();
-    if (!t) return;
-    // 站点面板短暂卸载/批量生成时用户改过微调：面板恢复后优先补写本地值
-    if (tfSync.dirty.size) {
-      TF_KEYS.forEach((k) => {
-        if (tfSync.dirty.has(k) && document.activeElement !== tfInputs(k)) applyLocalTransformToSite(k, true);
-      });
-    }
-    if (!tfSync.bootstrapped) {
-      tfSync.bootstrapped = true;
-      if (tfSyncedFlag) {
-        // 页面加载后的首次连接：恢复上次保存的微调值到站点
-        TF_KEYS.forEach((k) => {
-          if (document.activeElement !== tfInputs(k)) applyLocalTransformToSite(k, true);
-        });
-        pullTransformFromSite();
-      } else {
-        // 首次使用以站点当前值为准，避免覆盖用户已有的变换
-        pullTransformFromSite();
-      }
-      tfSyncedFlag = true;
-      savePrefs();
-      return;
-    }
-    // 同一页面内模型切换 / 面板重挂载：以站点当前值为准，避免把旧模型的值带过去
-    pullTransformFromSite();
-  }
-
-  function startTransformSync() {
-    refreshTransformSync();
-    setInterval(() => {
-      if (document.hidden) return;
-      refreshTransformSync();
-    }, 250);
-  }
+  // X / Y 偏移与缩放统一由站点自身的「变换」面板控制，插件不再维护本地微调参数。
+  // 预览与截图共用同一套取景参数，比例完全一致。
 
   function syncComposeUI() {
     const zoomOn = !!(ui.optZoom && ui.optZoom.checked);
@@ -1186,16 +922,27 @@
     }
   }
 
+  // 预览画布尺寸：严格保持与输出相同的宽高比，按屏幕高度选择最大边长。
+  // 画布背板按设备像素比放大，预览更清晰；CSS 尺寸决定布局，避免被拉伸变形。
+  let composePreview = { w: 120, h: 120, dprX: 1, dprY: 1 };
+
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
-    // 矮屏（如 768/720 高度）自动缩小预览，保证主面板内容不被挤出可视区
-    const max = window.innerHeight < 820 ? 92 : 120;
-    const scale = Math.min(max / Math.max(1, w), max / Math.max(1, h));
-    const cw = Math.max(80, Math.round(w * scale));
-    const ch = Math.max(80, Math.round(h * scale));
-    if (ui.composeCanvas.width !== cw) ui.composeCanvas.width = cw;
-    if (ui.composeCanvas.height !== ch) ui.composeCanvas.height = ch;
+    const max = window.innerHeight >= 900 ? 210 : window.innerHeight >= 800 ? 185 : 150;
+    const box = ui.composeCanvas.parentElement;
+    const availW = Math.max(80, ((box && box.clientWidth) || 276) - 10);
+    const scale = Math.min(availW / Math.max(1, w), max / Math.max(1, h));
+    const cw = Math.max(1, Math.round(w * scale));
+    const ch = Math.max(1, Math.round(h * scale));
+    const ratio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    const bw = Math.max(1, Math.round(cw * ratio));
+    const bh = Math.max(1, Math.round(ch * ratio));
+    if (ui.composeCanvas.width !== bw) ui.composeCanvas.width = bw;
+    if (ui.composeCanvas.height !== bh) ui.composeCanvas.height = bh;
+    ui.composeCanvas.style.width = `${cw}px`;
+    ui.composeCanvas.style.height = `${ch}px`;
+    composePreview = { w: cw, h: ch, dprX: bw / cw, dprY: bh / ch };
   }
 
   function scheduleComposePreview() {
@@ -1206,14 +953,14 @@
     }, 60);
   }
 
-  // 实时构图预览：与截图共用 buildFrameDraw / applyMirror，保证预览与导出结果一致
+  // 实时构图预览：与截图共用 buildFrameDraw / applyMirror，严格按输出宽高比渲染
   function drawComposePreview() {
     if (!ui.composeCanvas) return;
     syncComposePreviewSize();
-    const W = ui.composeCanvas.width;
-    const H = ui.composeCanvas.height;
+    const { w: W, h: H, dprX, dprY } = composePreview;
     const ctx = ui.composeCanvas.getContext('2d');
     if (!ctx) return;
+    ctx.setTransform(dprX, 0, 0, dprY, 0, 0);
     ctx.clearRect(0, 0, W, H);
     const centerText = (text) => {
       ctx.fillStyle = 'rgba(127,127,127,.75)';
@@ -1232,8 +979,7 @@
     if (!view) return centerText('暂无模型');
     if (!ui.optZoom || !ui.optZoom.checked) return centerText('自动构图已关闭');
     const sil = measureHeadRect(view);
-    const tf = getTransform();
-    const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue(), tf);
+    const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue());
     if (!draw) return centerText('无法测量构图');
     try {
       paintBackground(ctx, W, H, state.backgroundColor);
@@ -1273,11 +1019,10 @@
       const vh = view.height || app.renderer.height || 400;
       if (vw <= 0 || vh <= 0) return null;
 
-      const tf = getTransform();
       const mode = composeMode;
       const ratio = composeRatioValue();
       const sil = ui.optZoom && ui.optZoom.checked ? measureHeadRect(view) : null;
-      const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf);
+      const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio);
       if (draw) {
         ctx.save();
         applyMirror(ctx, W, H);
@@ -3701,10 +3446,6 @@
           mirrorV: !!(ui.mirrorV && ui.mirrorV.checked),
           outW: ui.optOutW.value,
           outH: ui.optOutH.value,
-          tfX: ui.optTfX.value,
-          tfY: ui.optTfY.value,
-          tfS: ui.optTfS.value,
-          tfSynced: tfSyncedFlag,
           scope: ui.scopeSel.value,
           collapsed: ui.panel.classList.contains('collapsed'),
           x: Math.round(rect.left),
@@ -3800,10 +3541,6 @@
         .num { width:56px; height:28px; border:1px solid var(--edp-accent-line); border-radius:8px; padding:0 7px;
           font-size:12px; color:var(--edp-text); background:var(--edp-card); transition:border-color .15s ease, box-shadow .15s ease; }
         .num.sm { width:100%; height:28px; font-size:11px; padding:0 6px; }
-        .fine-row { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:8px; }
-        .opts .fine-item { display:grid; grid-template-columns:24px minmax(0,1fr) 12px; align-items:center; gap:4px;
-          min-width:0; color:var(--edp-muted); font-size:11px; cursor:default; }
-        .fine-item .u { color:var(--edp-muted); font-size:10px; }
         .check-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:6px 10px; }
         .opts .check-grid label { min-height:24px; }
         .opts .check-wide { min-height:28px; }
@@ -3828,7 +3565,7 @@
         .compose-preview { display:flex; justify-content:center; align-items:center; width:100%; min-height:72px; padding:4px;
           border:1px dashed var(--edp-line); border-radius:9px;
           background: repeating-conic-gradient(rgba(127,127,127,.12) 0% 25%, transparent 0% 50%) 50% / 12px 12px; }
-        .compose-preview canvas { display:block; max-width:100%; max-height:120px; border-radius:6px; }
+        .compose-preview canvas { display:block; max-width:100%; max-height:210px; border-radius:6px; }
         .act { border:none; border-radius:999px; height:38px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
           transition: transform .12s ease, box-shadow .12s ease; }
         .act:active { transform: scale(.975); }
@@ -4000,11 +3737,6 @@
               <button type="button" data-size="300">300×300</button>
               <button type="button" data-size="400">400×400</button>
             </div>
-            <div class="fine-row" title="与站点「变换」面板双向同步：X / Y 为像素，缩放为百分比">
-              <label class="fine-item"><span>X</span><input type="number" id="optTfX" class="num sm" value="0" min="-400" max="400" step="5"><span class="u"></span></label>
-              <label class="fine-item"><span>Y</span><input type="number" id="optTfY" class="num sm" value="0" min="-400" max="400" step="5"><span class="u"></span></label>
-              <label class="fine-item"><span>缩放</span><input type="number" id="optTfS" class="num sm" value="100" min="30" max="300" step="5"><span class="u">%</span></label>
-            </div>
             <div class="check-grid">
               <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
               <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
@@ -4160,9 +3892,6 @@
     ui.composeCanvas = root.getElementById('composeCanvas');
     ui.optOutW = root.getElementById('optOutW');
     ui.optOutH = root.getElementById('optOutH');
-    ui.optTfX = root.getElementById('optTfX');
-    ui.optTfY = root.getElementById('optTfY');
-    ui.optTfS = root.getElementById('optTfS');
     ui.sizePresets = root.getElementById('sizePresets');
     const syncSizePresets = () => {
       if (!ui.sizePresets) return;
@@ -4194,10 +3923,6 @@
     if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
     if (prefs.outW) ui.optOutW.value = prefs.outW;
     if (prefs.outH) ui.optOutH.value = prefs.outH;
-    if (prefs.tfX !== undefined) ui.optTfX.value = prefs.tfX;
-    if (prefs.tfY !== undefined) ui.optTfY.value = prefs.tfY;
-    if (prefs.tfS !== undefined) ui.optTfS.value = prefs.tfS;
-    tfSyncedFlag = prefs.tfSynced === true;
     if (prefs.scope) ui.scopeSel.value = prefs.scope;
     syncSizePresets();
     syncComposeUI();
@@ -4358,32 +4083,6 @@
         scheduleComposePreview();
       })
     );
-    // 微调：任意一侧改动即时同步；输入过程中不强制夹取，失焦/确认时再规范化
-    [ui.optTfX, ui.optTfY, ui.optTfS].forEach((el, i) => {
-      const key = TF_KEYS[i];
-      el.addEventListener('input', () => {
-        tfSyncedFlag = true;
-        tfSync.dirty.set(key, el.value);
-        applyLocalTransformToSite(key, false);
-        scheduleComposePreview();
-      });
-      el.addEventListener('change', () => {
-        tfSyncedFlag = true;
-        const min = parseFloat(el.min);
-        const max = parseFloat(el.max);
-        const step = parseFloat(el.step) || 1;
-        let v = parseFloat(el.value);
-        if (!Number.isFinite(v)) v = key === 'scale' ? 100 : 0;
-        if (Number.isFinite(min)) v = Math.max(v, min);
-        if (Number.isFinite(max)) v = Math.min(v, max);
-        v = snapTfValue(v, Number.isFinite(min) ? min : 0, step);
-        el.value = String(Number(v.toFixed(4)));
-        tfSync.dirty.set(key, el.value);
-        applyLocalTransformToSite(key, true);
-        savePrefs();
-        scheduleComposePreview();
-      });
-    });
     // 构图模式 / 自定义比例 / 镜像：即时生效并刷新预览
     ui.composeModes.querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
@@ -4496,7 +4195,7 @@
     }
     const state = readPageState();
     if (!state) {
-      const loaded = !!findViewerCanvas() || !!findSiteTransformPanel();
+      const loaded = !!findViewerCanvas();
       setPreviewError(loaded ? '模型已加载，正在读取动作 / 表情…' : '未检测到模型（请先选择角色与模型）。');
       return;
     }
@@ -5215,7 +4914,7 @@
       // 画布已存在且不在 Now Loading：模型其实已经加载，只是动作/表情状态尚未读取到，
       // 不再误报「未检测到模型」。
       const canvas = findViewerCanvas();
-      const loaded = !!canvas || !!findSiteTransformPanel();
+      const loaded = !!canvas;
       const loading = canvas ? siteViewerLoading() : false;
       const t = loaded && !loading ? '模型已加载，正在读取动作 / 表情…' : '未检测到模型（请先选择角色与模型）';
       if (ui.status.textContent !== t) ui.status.textContent = t;
@@ -5265,7 +4964,6 @@
     marker.style.display = 'none';
     ui.host.appendChild(marker);
     refreshStatus();
-    startTransformSync();
     // 降低轮询频率，并在浏览器空闲时再扫描，避免页面打开时与站点渲染抢主线程
     const tickRefresh = () => {
       if (document.hidden) return;
