@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.9
+// @version      3.0.10
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -2096,11 +2096,21 @@
           /* 忽略 */
         }
         await clickElement(opt);
-        await sleep(260);
-        const stillOpen = !!document.querySelector('[role="option"]');
+        // 等待下拉关闭即视为选择成功；后台标签页 setTimeout 会被节流，
+        // 这里用 workerSleep 精确计时并轮询，避免因文本更新滞后而误判未选中、重复点击。
+        let closed = false;
+        const waitDeadline = Date.now() + 2000;
+        while (Date.now() < waitDeadline) {
+          if (!document.querySelector('[role="option"]')) {
+            closed = true;
+            break;
+          }
+          await workerSleep(60);
+        }
+        if (closed) return;
+        // 下拉仍未关：以触发器文本是否更新为兜底判断
         const txt = (trigger.textContent || '').trim();
-        const matched = txt && (txt.includes(text) || text.includes(txt));
-        if (!stillOpen || matched) return;
+        if (txt && (txt.includes(text) || text.includes(txt))) return;
         logWarn(`选择「${text}」未生效，重试 ${i + 1}/${tries}`);
         closeDropdown();
         if (i < tries - 1) await workerSleep(opts.retryDelay || 600);
@@ -2147,7 +2157,8 @@
         logged = true;
         logInfo(`等待模型加载：${costumeText}`);
       }
-      await sleep(400);
+      // 后台标签页 setTimeout 被节流：用 workerSleep 精确轮询，避免检测滞后误判超时
+      await workerSleep(400);
     }
     throw Error(`模型加载超时（30 秒）：${costumeText}`);
   }
@@ -2169,7 +2180,7 @@
       /(^|\s)(active|selected|on)(\s|$)/.test(btn.className || '');
     if (selected) return;
     await clickElement(btn);
-    await sleep(1000);
+    await workerSleep(1000);
   }
 
   function closePicker() {
@@ -2434,8 +2445,11 @@
       for (const c of charSelections) {
         await pauseGate(signal);
         try {
-          await selectDropdownOption(charTrigger, c.name, { tries: 3 });
-          await sleep(600);
+          // 每次迭代都重新定位角色下拉：切后台/DOM 重建后旧引用会失效
+          const charTrig = charSelectTrigger() || charTrigger;
+          if (!charTrig) throw Error('角色下拉框丢失');
+          await selectDropdownOption(charTrig, c.name, { tries: 3 });
+          await workerSleep(600);
           // 已展开并加载过：用勾选结果；否则重新读取（多轮重试），避免加载未完成就误判为空
           let costumes = [];
           if (c.costumes && c.costumes.length) {
