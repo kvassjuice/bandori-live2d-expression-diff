@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.5.0
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、按头顶到脚底身高比例的头像25%/半身50%/全身100%/自定义截取构图（顶部留白0.3%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.6.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像按肩线/半身按头部比例/全身完整保留/自定义按头顶到脚底比例截取（顶部留白0.3%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -608,8 +608,9 @@
 
   /* ============================ 截图导出 ============================ */
 
-  // 测量人物整体轮廓外接框（扫描 120px，返回源画布像素坐标），
-  // 同时保留逐行左右边界，供按身高比例截取时计算实际取景宽度。
+  // 测量人物整体轮廓外接框 + 头部度量（扫描 120px，返回源画布像素坐标）。
+  // headW/headCx 取顶部 30% 高度区间内的最大行宽及其中心，近似发+脸的轮廓；
+  // 同时保留逐行左右边界，供头像肩线与按比例截取时计算取景宽度。
   function measureHeadRect(view) {
     const sw = 120;
     const c = document.createElement('canvas');
@@ -646,6 +647,17 @@
     if (maxX < 0) return null;
     const kx = view.width / sw;
     const ky = view.height / sw;
+    const band = Math.max(1, Math.round((maxY - minY + 1) * 0.3));
+    let headW = 0;
+    let headCx = (minX + maxX) / 2;
+    for (let y = minY; y <= Math.min(maxY, minY + band - 1); y++) {
+      if (rowR[y] < 0) continue;
+      const wRow = rowR[y] - rowL[y] + 1;
+      if (wRow > headW) {
+        headW = wRow;
+        headCx = (rowL[y] + rowR[y]) / 2;
+      }
+    }
     return {
       top: minY * ky,
       bottom: maxY * ky,
@@ -654,7 +666,9 @@
       w: (maxX - minX + 1) * kx,
       h: (maxY - minY + 1) * ky,
       cx: ((minX + maxX) / 2) * kx,
-      // 逐行轮廓采样：供按比例截取时计算实际取景宽度
+      headW: Math.max(1, headW) * kx,
+      headCx: headCx * kx,
+      // 逐行轮廓采样：供头像肩线与按比例截取时计算取景宽度
       sample: {
         sw,
         kx,
@@ -663,18 +677,32 @@
         maxY,
         rowL: Array.from(rowL),
         rowR: Array.from(rowR),
+        sampleHeadW: Math.max(1, headW),
+        headBandEnd: Math.min(maxY, minY + band - 1),
       },
     };
   }
 
-  // 构图截取统一以「头顶 → 脚底」的身高为基准：
-  // 头像 25%、半身 50%、全身 100%，自定义由滑块数值决定。
-  // 截取窗口宽度按输出宽高比计算，等比铺满画面（顶部留白 0.3%），
-  // 因此比例数值与实际可见身高比例严格一致，不会按截取宽度二次缩放。
+  // 固定构图沿用参考图取景：半身按头部比例（头宽约占画面 50%，铺满高度），
+  // 头像按肩线截取（头宽约占画面 70%），全身完整保留；自定义按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.003;
+  const HEAD_TARGET = 0.5;
+  const AVATAR_SHOULDER = 1.55; // 头像模式截到肩线：约 1.55 倍头宽
   const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   let composePreviewTimer = null;
+
+  function headZoomFromHead(sil, sizeW, sizeH) {
+    if (!sil || !sil.headW) return null;
+    const w = Number(sizeW) || 200;
+    const h = Number(sizeH) || w;
+    const base = Math.min(w, h);
+    const sHead = clamp((base * HEAD_TARGET) / sil.headW, 0.02, 32);
+    const silH = sil.bottom - sil.top;
+    const sFill = silH > 0 ? (h * (1 - TOP_MARGIN)) / silH : 0;
+    const s = clamp(Math.max(sHead, sFill), 0.02, 32);
+    return { s, cx: sil.headCx, top: sil.top, bottom: sil.bottom };
+  }
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
   function cropWindowBounds(sil, topY, bottomY) {
@@ -695,8 +723,31 @@
     return { left: sil.left, right: sil.right };
   }
 
-  // 头像 / 半身 / 全身 / 自定义比例共用：按"头顶 → 脚底"的指定比例截取，
-  // 截取窗口宽度与输出宽高比一致，等比铺满画面，保证比例数值与实际截取位置严格对应。
+  // 头像模式的截取底线：优先识别颈部后重新变宽的肩线，识别失败时按头宽估算
+  function avatarCropBottom(sil) {
+    const fallback = Math.min(sil.bottom, sil.top + sil.headW * AVATAR_SHOULDER);
+    const sp = sil.sample;
+    if (!sp || !sp.sampleHeadW) return fallback;
+    const { rowL, rowR, ky, maxY, sampleHeadW, headBandEnd } = sp;
+    const limit = Math.min(maxY, Math.round(headBandEnd + sampleHeadW * 0.9));
+    let neck = -1;
+    let minW = Infinity;
+    for (let y = headBandEnd + 1; y <= limit; y++) {
+      if (rowR[y] < 0 || rowL[y] >= sp.sw) continue;
+      const wRow = rowR[y] - rowL[y] + 1;
+      if (wRow < minW) {
+        minW = wRow;
+        neck = y;
+      }
+      if (neck > 0 && wRow > sampleHeadW * 0.85) {
+        return Math.min(sil.bottom, (y + 1) * ky);
+      }
+    }
+    return fallback;
+  }
+
+  // 头像 / 全身 / 自定义比例共用：头像按肩线截取，全身完整保留，
+  // 自定义按"头顶 → 脚底"的指定比例截取，并铺满输出画面。
   function cropComposeLayout(sil, W, H, mode, ratio, vw, vh) {
     if (!sil || !(sil.h > 0)) return null;
     const top = sil.top;
@@ -707,6 +758,15 @@
       const cropW = Math.max(1, b.right - b.left);
       const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / fullH), 0.02, 32);
       return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: fullH, cropCx: (b.left + b.right) / 2 };
+    }
+    if (mode === 'avatar') {
+      // 头像：截到肩线，按截取窗口内实际轮廓宽度等比放入画布
+      const bottom = clamp(avatarCropBottom(sil), top + 1, sil.bottom);
+      const cropH = bottom - top;
+      const b = cropWindowBounds(sil, top, bottom);
+      const cropW = Math.max(1, b.right - b.left);
+      const s = clamp(Math.min(W / cropW, (H * (1 - TOP_MARGIN)) / cropH), 0.02, 32);
+      return { s, srcX: b.left, srcY: top, srcW: cropW, srcH: cropH, cropCx: (b.left + b.right) / 2 };
     }
     const r = clamp(Number(ratio) / 100, 0, 1);
     let cropH = Math.max(1, fullH * r);
@@ -740,6 +800,34 @@
       const dw = vw * fit;
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2 + tf.dx, dy: (H - dh) / 2 + tf.dy, dw, dh };
+    }
+    // 半身：按头部大小归一化，头宽约占画面 50%，轮廓铺满高度（默认，参考图一）
+    if (!mode || mode === 'half') {
+      const z = headZoomFromHead(sil, W, H);
+      if (!z) return null;
+      const s = z.s * tf.sc;
+      const dx = W / 2 - s * z.cx + tf.dx;
+      let dy = H * TOP_MARGIN - s * z.top;
+      // 轮廓未触底时整体下移补满（不改变头部尺寸），消除底部空白
+      if (Number.isFinite(z.bottom)) {
+        const gap = H - (dy + s * z.bottom);
+        if (gap > 0) dy += gap;
+      }
+      dy += tf.dy;
+      const srcX = -dx / s;
+      const srcY = -dy / s;
+      const srcW = W / s;
+      const srcH = H / s;
+      const x0 = Math.max(0, srcX);
+      const y0 = Math.max(0, srcY);
+      const x1 = Math.min(vw, srcX + srcW);
+      const y1 = Math.min(vh, srcY + srcH);
+      if (!(x1 > x0 && y1 > y0)) return null;
+      const tx = ((x0 - srcX) / srcW) * W;
+      const ty = ((y0 - srcY) / srcH) * H;
+      const tw = ((x1 - x0) / srcW) * W;
+      const th = ((y1 - y0) / srcH) * H;
+      return { sx: x0, sy: y0, sw: x1 - x0, sh: y1 - y0, dx: tx, dy: ty, dw: tw, dh: th };
     }
     const layout = cropComposeLayout(sil, W, H, mode, ratio, vw, vh);
     if (!layout) return null;
@@ -1009,17 +1097,9 @@
     }, 180);
   }
 
-  function setTfSyncState(on) {
-    if (!ui.tfSyncState) return;
-    const text = on ? '站点变换：已同步' : '站点变换：未连接';
-    if (ui.tfSyncState.textContent !== text) ui.tfSyncState.textContent = text;
-    ui.tfSyncState.classList.toggle('on', on);
-  }
-
   // 站点 → 脚本：读取三个控件的当前值并写回「微调」
   function pullTransformFromSite() {
     const t = readSiteTransform();
-    setTfSyncState(!!t);
     if (!t) return false;
     let changed = false;
     if (t.x.valid) changed = tfSetLocal('x', t.x.value) || changed;
@@ -1088,10 +1168,7 @@
   // 轮询兜底：模型切换、重置按钮等不经过输入事件的状态变化也能同步
   function refreshTransformSync() {
     const found = findSiteTransformPanel();
-    if (!found) {
-      setTfSyncState(false);
-      return;
-    }
+    if (!found) return;
     bindSiteTfPanel(found);
     const t = readSiteTransform();
     if (!t) return;
@@ -1149,7 +1226,7 @@
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
-    const max = 180;
+    const max = 140;
     const scale = Math.min(max / Math.max(1, w), max / Math.max(1, h));
     const cw = Math.max(80, Math.round(w * scale));
     const ch = Math.max(80, Math.round(h * scale));
@@ -3756,13 +3833,13 @@
         .num { width:56px; height:28px; border:1px solid var(--edp-accent-line); border-radius:8px; padding:0 7px;
           font-size:12px; color:var(--edp-text); background:var(--edp-card); transition:border-color .15s ease, box-shadow .15s ease; }
         .num.sm { width:100%; height:28px; font-size:11px; padding:0 6px; }
-        .fine-head { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--edp-muted); font-size:10px; }
-        .tf-sync { color:var(--edp-muted); }
-        .tf-sync.on { color:var(--edp-accent); }
         .fine-row { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:8px; }
         .opts .fine-item { display:grid; grid-template-columns:24px minmax(0,1fr) 12px; align-items:center; gap:4px;
           min-width:0; color:var(--edp-muted); font-size:11px; cursor:default; }
         .fine-item .u { color:var(--edp-muted); font-size:10px; }
+        .check-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:6px 10px; }
+        .opts .check-grid label { min-height:24px; }
+        .opts .check-wide { min-height:28px; }
         .num::-webkit-outer-spin-button, .num::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
         .num { appearance:textfield; -moz-appearance:textfield; }
         .num:focus { outline:none; border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
@@ -3778,14 +3855,13 @@
         .compose-range span { display:flex; justify-content:space-between; align-items:center; }
         .compose-range input[type=range] { width:100%; margin:0; accent-color:var(--edp-accent); cursor:pointer; }
         .compose-range input[type=range]:disabled { opacity:.45; cursor:not-allowed; }
-        .compose-hint { font-size:10px; line-height:1.4; color:var(--edp-muted); }
         .compose-mirror { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; font-size:11px; color:var(--edp-text); }
         .compose-mirror label { display:flex; align-items:center; gap:5px; cursor:pointer; }
         .compose-mirror input { width:14px; height:14px; margin:0; flex:none; accent-color:var(--edp-accent); cursor:pointer; }
         .compose-preview { display:flex; justify-content:center; align-items:center; width:100%; min-height:80px; padding:6px;
           border:1px dashed var(--edp-line); border-radius:9px;
           background: repeating-conic-gradient(rgba(127,127,127,.12) 0% 25%, transparent 0% 50%) 50% / 12px 12px; }
-        .compose-preview canvas { display:block; max-width:100%; max-height:180px; border-radius:6px; }
+        .compose-preview canvas { display:block; max-width:100%; max-height:140px; border-radius:6px; }
         .act { border:none; border-radius:999px; height:40px; padding:0 14px; font-size:13px; font-weight:700; cursor:pointer;
           transition: transform .12s ease, box-shadow .12s ease; }
         .act:active { transform: scale(.975); }
@@ -3947,35 +4023,35 @@
               <button type="button" data-size="300">300×300</button>
               <button type="button" data-size="400">400×400</button>
             </div>
-            <div class="fine-head"><span>微调</span><span class="tf-sync" id="tfSyncState">站点变换：未连接</span></div>
             <div class="fine-row" title="与站点「变换」面板双向同步：X / Y 为像素，缩放为百分比">
               <label class="fine-item"><span>X</span><input type="number" id="optTfX" class="num sm" value="0" min="-400" max="400" step="5"><span class="u"></span></label>
               <label class="fine-item"><span>Y</span><input type="number" id="optTfY" class="num sm" value="0" min="-400" max="400" step="5"><span class="u"></span></label>
               <label class="fine-item"><span>缩放</span><input type="number" id="optTfS" class="num sm" value="100" min="30" max="300" step="5"><span class="u">%</span></label>
             </div>
-            <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
-            <label><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.01" min="0.001" max="10" step="any"> 秒）</label>
-            <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
-            <label><input type="checkbox" id="optZoom" checked> 自动构图</label>
-            <label title="失败、卡顿跳过或图片不完整的模型会自动重试，最多 3 次"><input type="checkbox" id="optAutoRetry" checked> 自动重试生成失败内容</label>
+            <div class="check-grid">
+              <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
+              <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
+              <label><input type="checkbox" id="optZoom" checked> 自动构图</label>
+              <label title="失败、卡顿跳过或图片不完整的模型会自动重试，最多 3 次"><input type="checkbox" id="optAutoRetry" checked> 自动重试失败</label>
+            </div>
+            <label class="check-wide"><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.01" min="0.001" max="10" step="any"> 秒）</label>
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头像：截取至肩膀位置（25% 身高）">头像</button>
-              <button type="button" data-mode="half" class="on" title="半身像（默认，50% 身高）">半身像</button>
-              <button type="button" data-mode="full" title="全身像：完整不裁切（100%）">全身像</button>
-              <button type="button" data-mode="custom" title="自定义：拖动下方比例">自定义</button>
+              <button type="button" data-mode="avatar" title="头像：截取至肩膀位置">头像</button>
+              <button type="button" data-mode="half" class="on" title="半身像（默认）">半身像</button>
+              <button type="button" data-mode="full" title="全身像：完整不裁切">全身像</button>
+              <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
             </div>
             <label class="compose-range">
               <span>截取比例 <b id="composeRatioVal">50%</b></span>
               <input type="range" id="composeRatio" min="0" max="100" step="1" value="50">
             </label>
-            <div class="compose-hint">头像 25% · 半身 50% · 全身 100%；拖动滑块会自动切换「自定义」。比例按头顶到脚底的身高计算，画面顶部留白 0.3%。</div>
             <div class="compose-mirror">
               <label><input type="checkbox" id="mirrorH"> 水平左右镜像</label>
               <label><input type="checkbox" id="mirrorV"> 垂直上下镜像</label>
             </div>
-            <div class="compose-preview"><canvas id="composeCanvas" width="180" height="180"></canvas></div>
+            <div class="compose-preview"><canvas id="composeCanvas" width="140" height="140"></canvas></div>
           </div>
           <button class="act primary" id="btnSmart">智能匹配并生成</button>
           <button class="act secondary" id="btnPickChars">选择角色 / 服装</button>
@@ -4020,7 +4096,6 @@
             <span class="sp"></span>
             <button class="pack-btn" id="packBtn" title="将打包队列中的全部结果下载为 ZIP">直接打包</button>
           </div>
-          <div class="hint">生成时可切换到其他标签页</div>
         </div>
       </div>
       <div class="picker" id="picker">
@@ -4103,7 +4178,6 @@
     ui.optTfX = root.getElementById('optTfX');
     ui.optTfY = root.getElementById('optTfY');
     ui.optTfS = root.getElementById('optTfS');
-    ui.tfSyncState = root.getElementById('tfSyncState');
     ui.sizePresets = root.getElementById('sizePresets');
     const syncSizePresets = () => {
       if (!ui.sizePresets) return;
