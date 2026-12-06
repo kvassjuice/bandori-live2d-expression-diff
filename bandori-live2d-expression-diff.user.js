@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.10
+// @version      3.0.11
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1941,8 +1941,25 @@
   }
 
   // 打开下拉并等待选项真正渲染，避免固定 400ms 抓到空列表
+  // 定位当前下拉对应的选项容器：优先用 aria-controls（Radix Select 会在 trigger 上标记），
+  // 避免把页面其它（未关闭）下拉的选项误读进来——这是"读错列表"的根因。
+  function dropdownRoot(trigger) {
+    if (!trigger) return document;
+    const cid = trigger.getAttribute && trigger.getAttribute('aria-controls');
+    if (cid) {
+      try {
+        const el = document.getElementById(cid);
+        if (el) return el;
+      } catch {
+        /* 忽略 */
+      }
+    }
+    const lb = document.querySelector('[role="listbox"]');
+    return lb || document;
+  }
+
   async function openDropdown(trigger, waitMs = 2500) {
-    if (!trigger) return [];
+    if (!trigger) return { opts: [], root: document };
     // 触发按钮可能在视口外：先滚动到可见，避免点空
     try {
       await scrollIntoViewSafe(trigger, 1000);
@@ -1951,13 +1968,23 @@
     }
     await clickElement(trigger);
     const deadline = Date.now() + waitMs;
+    let root = dropdownRoot(trigger);
     let opts = [];
     while (Date.now() < deadline) {
-      opts = Array.from(document.querySelectorAll('[role="option"]'));
+      opts = Array.from(root.querySelectorAll('[role="option"]'));
       if (opts.length) break;
+      // aria-controls 的容器可能尚未渲染：退回全局查找一次
+      if (root === document) {
+        opts = Array.from(document.querySelectorAll('[role="option"]'));
+        if (opts.length) break;
+      }
+      root = dropdownRoot(trigger);
       await workerSleep(120);
     }
-    return opts;
+    if (!opts.length && root !== document) {
+      opts = Array.from(root.querySelectorAll('[role="option"]'));
+    }
+    return { opts, root };
   }
 
   const optionText = (o) => (o.textContent || '').trim();
@@ -1972,8 +1999,9 @@
     return task;
   }
 
-  const readVisibleOptionTexts = (seen) => {
-    document.querySelectorAll('[role="option"]').forEach((o) => {
+  const readVisibleOptionTexts = (seen, root) => {
+    const scope = root || document;
+    scope.querySelectorAll('[role="option"]').forEach((o) => {
       const t = optionText(o);
       if (!isPlaceholderText(t)) seen.add(t);
     });
@@ -2029,13 +2057,14 @@
   // - 选项已全部在 DOM（列表不可滚动）时，只读一次，完全不滚动；
   // - 仅当列表可滚动（含父级滚动容器）时才按屏高分段向下步进，每段读一次，到底即停并限制步数；
   // - 结束后恢复原来的滚动位置，不干扰用户后续操作。
-  async function collectOptionTexts(maxMs = 3000) {
+  async function collectOptionTexts(maxMs = 3000, root = null) {
+    const scope = root || document;
     const seen = new Set();
-    readVisibleOptionTexts(seen);
-    const listbox = document.querySelector('[role="listbox"]');
-    const anchor = listbox || document.querySelector('[role="option"]');
+    readVisibleOptionTexts(seen, scope);
+    const listbox = scope.querySelector ? (scope.querySelector('[role="listbox"]') || scope) : scope;
+    const anchor = scope.querySelector ? scope.querySelector('[role="option"]') : null;
     let box = anchor ? findScrollable(anchor) : null;
-    if (!box && anchor && anchor.scrollHeight > anchor.clientHeight + 2) box = anchor;
+    if (!box && listbox && typeof listbox.scrollHeight === 'number' && listbox.scrollHeight > listbox.clientHeight + 2) box = listbox;
     if (!box) return Array.from(seen);
 
     const origTop = box.scrollTop;
@@ -2049,7 +2078,7 @@
         const step = Math.max(40, Math.floor(box.clientHeight * 0.8));
         box.scrollTop = Math.min(box.scrollHeight, box.scrollTop + step);
         await workerSleep(60);
-        readVisibleOptionTexts(seen);
+        readVisibleOptionTexts(seen, scope);
         if (seen.size === lastCount) stable += 1;
         else {
           stable = 0;
@@ -2070,8 +2099,8 @@
 
   async function readOptionsUnlocked(trigger, opts = {}) {
     if (!trigger) return [];
-    await openDropdown(trigger);
-    const texts = await collectOptionTexts(opts.maxMs || 3000);
+    const { root } = await openDropdown(trigger);
+    const texts = await collectOptionTexts(opts.maxMs || 3000, root);
     closeDropdown();
     await workerSleep(160);
     return texts;
@@ -2081,11 +2110,11 @@
   async function selectOptionUnlocked(trigger, text, opts = {}) {
     const tries = Math.max(1, opts.tries || 1);
     for (let i = 0; i < tries; i++) {
-      const list = await openDropdown(trigger);
+      const { opts: list, root } = await openDropdown(trigger);
       let opt = list.find((o) => optionText(o) === text);
       if (!opt) {
-        await collectOptionTexts(2000);
-        opt = Array.from(document.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
+        await collectOptionTexts(2000, root);
+        opt = Array.from(root.querySelectorAll('[role="option"]')).find((o) => optionText(o) === text);
       }
       if (opt) {
         // 选项可能在滚动容器外：先滚到可见再点击，并校验是否真的选中
@@ -2101,7 +2130,7 @@
         let closed = false;
         const waitDeadline = Date.now() + 2000;
         while (Date.now() < waitDeadline) {
-          if (!document.querySelector('[role="option"]')) {
+          if (!root.querySelector('[role="option"]')) {
             closed = true;
             break;
           }
@@ -2254,6 +2283,12 @@
         if (attempt) await workerSleep(700);
         const costTrigger = costumeSelectTrigger();
         list = costTrigger ? await readDropdownOptions(costTrigger, { maxMs: 6000 }) : [];
+        // 兜底：若读到的"服装"里混入了当前角色名，说明读错了下拉，剔除并视为无效重读
+        const polluted = list.filter((n) => n === c.name).length;
+        if (polluted) {
+          logWarn(`角色「${c.name}」的服装列表疑似读错（混入角色名），已剔除 ${polluted} 项`);
+          list = list.filter((n) => n !== c.name);
+        }
       }
       c.costumes = [...new Set(list)].map((n) => ({ name: n, checked: c.checked }));
       if (c.costumes.length) logInfo(`角色「${c.name}」读取到 ${c.costumes.length} 套服装`);
@@ -2459,6 +2494,12 @@
               if (attempt) await workerSleep(800);
               const ct = costumeSelectTrigger();
               costumes = ct ? await readDropdownOptions(ct, { maxMs: 6000 }) : [];
+              // 兜底：剔除读错下拉混入的角色名
+              const polluted = costumes.filter((n) => n === c.name).length;
+              if (polluted) {
+                logWarn(`角色「${c.name}」的服装列表疑似读错（混入角色名），已剔除 ${polluted} 项`);
+                costumes = costumes.filter((n) => n !== c.name);
+              }
             }
           }
           costumes = [...new Set(costumes)];
