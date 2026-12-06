@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.2.1
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.3.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -869,6 +869,8 @@
   const packQueue = { zip: null, count: 0, name: '勾选角色服装差分', source: null, mode: 'smart' };
   // 最近一次勾选批量的未完成项（供单项重试/自动重试时合并更新）
   let batchResult = { failed: [], skipped: [], attempts: new Map(), source: null, mode: 'smart' };
+  // 当前结果清单实际展示的条目（用于判断「一键重试」是否适用）
+  let displayedResult = { failed: [], skipped: [] };
   let autoRetryActive = false; // 自动重试进行中标记，避免重入
 
   // 自动重试是否开启（实时读取开关，无需重启）
@@ -1727,15 +1729,20 @@
   }
 
   // 共享执行循环：重置→稳定→测缩放→逐任务截图→打包/散下载
-  async function runTasks(state, tasks, base, suffix) {
+  async function runTasks(state, tasks, base, suffix, opts = {}) {
+    // 一键重试时复用同一组任务与参数，无需用户重新配置
+    const retryTasks = opts.retry || (() => runTasks(state, tasks, base, suffix));
     if (autoRetryActive) {
-      alert('自动重试进行中，请等待完成后再开始新的生成任务。');
+      showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryTasks, '生成图片');
       return;
     }
     // 开始新任务前先导出上次未处理的打包队列，避免旧结果被覆盖
     if (packQueue.count) {
       const okFlush = await flushPackQueue('开始新任务前自动打包');
-      if (!okFlush) return alert('上次未打包的结果导出失败，请先点击「直接打包」重试。');
+      if (!okFlush) {
+        showFailure('上次未打包的结果导出失败，请先重新打包。', () => packNow(), '导出打包队列');
+        return;
+      }
     }
     run.active = true;
     run.paused = false;
@@ -1909,9 +1916,20 @@
       }
       setProgress(tasks.length, tasks.length, '完成');
       if (skipped.length) logWarn(`本批因卡顿跳过 ${skipped.length} 帧：`, skipped);
+      if (failed.length || skipped.length) {
+        const n = failed.length + skipped.length;
+        showFailure(`本批完成，但有 ${n} 帧未生成成功，可整批重试。`, retryTasks, '生成图片');
+      } else {
+        clearFailure();
+      }
       setRunResult(failed, skipped);
     } catch (err) {
-      if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') console.error('[表情差分助手]', err);
+      const cancelled = !!(err && (err.message === 'Cancelled' || err.name === 'AbortError'));
+      if (!cancelled) {
+        const msg = err && err.message ? err.message : String(err);
+        console.error('[表情差分助手]', err);
+        showFailure('生成失败：' + msg, retryTasks, '生成图片');
+      }
       // 终止时把已经截完的部分也打包下载，避免白跑
       let packaged = false;
       try {
@@ -1927,7 +1945,8 @@
       } catch {
         /* 忽略打包失败 */
       }
-      setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
+      if (cancelled) setProgress(done, total, packaged ? '已终止 · 部分结果已导出' : '已终止');
+      else setProgress(done, total, packaged ? '生成失败 · 部分结果已导出' : '生成失败');
       setRunResult(failed, skipped);
     } finally {
       clearInterval(progTimer);
@@ -1952,17 +1971,18 @@
 
   async function runBatch() {
     if (run.active || matching) return;
-    if (autoRetryActive) return alert('自动重试进行中，请等待完成后再开始新的生成任务。');
+    const retryBatch = () => runBatch();
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryBatch, '智能匹配并生成');
     const state = readPageState();
-    if (!state) return alert('未检测到已加载的模型，请先选择角色与模型。');
+    if (!state) return showFailure('未检测到已加载的模型，请先选择角色与模型。', retryBatch, '智能匹配并生成');
     const motionKeys = state.motions ? Object.keys(state.motions) : [];
-    if (!motionKeys.length) return alert('该模型没有可用动作。');
-    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    if (!motionKeys.length) return showFailure('该模型没有可用动作。', retryBatch, '智能匹配并生成');
+    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryBatch, '智能匹配并生成');
     const base = sanitize(state.customName && state.customName.trim() ? state.customName.trim() : state.selectedModel || 'model');
 
     if (!state.expressions.length) {
       // 无表情模型：对每个姿势各截一张
-      await runTasks(state, buildFullTasks(state), base, '姿势');
+      await runTasks(state, buildFullTasks(state), base, '姿势', { retry: retryBatch });
       return;
     }
 
@@ -1981,25 +2001,29 @@
       matching = false;
       run.ac = null;
       setRunningUI(false);
-      if (e && e.message !== 'Cancelled') alert('智能匹配失败：' + (e && e.message ? e.message : e));
-      else setProgLabel('已终止');
+      if (e && e.message !== 'Cancelled') {
+        showFailure('智能匹配失败：' + (e && e.message ? e.message : e), retryBatch, '智能匹配');
+      } else {
+        setProgLabel('已终止');
+      }
       return;
     }
     matching = false;
     const tasks = [{ motion: null, expr: null }];
     for (const m of matches) tasks.push({ motion: m.motion, expr: m.expr });
-    await runTasks(state, tasks, base, '智能匹配');
+    await runTasks(state, tasks, base, '智能匹配', { retry: retryBatch });
   }
 
   // 按选择框范围下载：当前动作×当前表情 / ×全部表情 / 全部动作×当前表情 / 全部×全部
   async function runScope() {
     if (run.active || matching) return;
-    if (autoRetryActive) return alert('自动重试进行中，请等待完成后再开始新的生成任务。');
+    const retryScope = () => runScope();
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryScope, '范围下载');
     const state = readPageState();
-    if (!state) return alert('未检测到已加载的模型，请先选择角色与模型。');
+    if (!state) return showFailure('未检测到已加载的模型，请先选择角色与模型。', retryScope, '范围下载');
     const motionKeys = state.motions ? Object.keys(state.motions) : [];
-    if (!motionKeys.length) return alert('该模型没有可用动作。');
-    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    if (!motionKeys.length) return showFailure('该模型没有可用动作。', retryScope, '范围下载');
+    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryScope, '范围下载');
     const scope = ui.scopeSel.value;
     const curM = currentMotionName(state);
     const curE = currentExpressionName(state);
@@ -2375,8 +2399,10 @@
 
   async function openPicker() {
     if (run.active || matching || ui.pkPick.loading) return;
-    if (autoRetryActive) return alert('自动重试进行中，请等待完成后再选择角色 / 服装。');
-    if (siteBatchRunning()) return alert('原站差分正在生成中，请等待其完成。');
+    const retryOpen = () => openPicker();
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再选择角色 / 服装。', retryOpen, '选择角色 / 服装');
+    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryOpen, '选择角色 / 服装');
+    clearFailure();
     ui.picker.classList.add('open');
     // 已有来源且加载过：保留上次勾选，直接展示
     if (ui.pkPick.source && ui.pkPick.chars.length) {
@@ -2390,6 +2416,28 @@
     ui.pkList.innerHTML = '<div class="pk-loading">请选择来源：Girls Band Party 或 Our Notes</div>';
     ui.pkOk.disabled = true;
     if (ui.pkSum) ui.pkSum.textContent = '未选择角色';
+  }
+
+  // 选择器内的失败提示 + 重试（与错误文案相邻）
+  function renderPickerError(message, retryFn) {
+    ui.pkList.textContent = '';
+    const box = document.createElement('div');
+    box.className = 'pk-error';
+    const span = document.createElement('span');
+    span.textContent = message;
+    const btn = document.createElement('button');
+    btn.className = 'mini wide';
+    btn.textContent = '重试';
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      btn.textContent = '加载中…';
+      Promise.resolve(retryFn()).catch((e) => {
+        renderPickerError('加载失败：' + (e && e.message ? e.message : e), retryFn);
+      });
+    });
+    box.appendChild(span);
+    box.appendChild(btn);
+    ui.pkList.appendChild(box);
   }
 
   async function loadPickerChars(src) {
@@ -2421,16 +2469,19 @@
       // 重新加载时保留已有勾选/已加载的服装，避免刷新丢失选择
       ui.pkPick.chars = names.map((n) => prev.get(n) || { name: n, checked: false, costumes: null });
       logInfo(`角色列表加载完成：${names.length} 个角色`);
+      clearFailure();
       renderPicker();
     } catch (e) {
-      ui.pkList.textContent = '加载失败：' + (e.message || e);
-      logWarn('加载角色列表失败：', e && e.message ? e.message : e);
+      const msg = e && e.message ? e.message : String(e);
+      logWarn('加载角色列表失败：', msg);
+      renderPickerError('加载失败：' + msg, () => loadPickerChars(src));
     } finally {
       ui.pkPick.loading = false;
     }
   }
 
   async function loadCostumesFor(c) {
+    c.costumeError = '';
     try {
       const charTrigger = charSelectTrigger();
       if (!charTrigger) throw Error('未找到角色下拉框');
@@ -2453,7 +2504,8 @@
       else logWarn(`角色「${c.name}」未读取到服装（可能是无服装模型）`);
     } catch (e) {
       c.costumes = [];
-      logWarn(`读取角色「${c.name}」服装失败：${e && e.message ? e.message : e}`);
+      c.costumeError = e && e.message ? e.message : String(e);
+      logWarn(`读取角色「${c.name}」服装失败：${c.costumeError}`);
     }
   }
 
@@ -2533,7 +2585,27 @@
       hd.appendChild(exp);
       row.appendChild(hd);
       if (pkExpanded.has(c.name)) {
-        if (c.costumes === null) {
+        if (c.costumeError) {
+          const err = document.createElement('div');
+          err.className = 'pk-error';
+          const span = document.createElement('span');
+          span.textContent = `读取${costLabel}失败：${c.costumeError}`;
+          const btn = document.createElement('button');
+          btn.className = 'mini wide';
+          btn.textContent = '重试';
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            btn.textContent = '加载中…';
+            c.costumeError = '';
+            c.costumes = null;
+            renderPicker();
+            await loadCostumesFor(c);
+            renderPicker();
+          });
+          err.appendChild(span);
+          err.appendChild(btn);
+          row.appendChild(err);
+        } else if (c.costumes === null) {
           const ld = document.createElement('div');
           ld.className = 'pk-loading';
           ld.textContent = `正在加载${costLabel}…`;
@@ -2589,16 +2661,38 @@
     const src = ui.pkPick.source;
     if (!chars.length || !src) return;
     const mode = ui.pkPick.mode || 'smart';
+    const snapshot = snapshotSelection(chars);
     closePicker();
-    const res = await runSelection(src, chars, mode);
-    // 正常结束后按开关自动重试未完成项（终止/取消时不自动重试）
+    clearFailure();
+    try {
+      await runSelectionFlow(src, snapshot, mode);
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      logWarn('批量生成异常：' + msg);
+      showFailure('批量生成失败：' + msg, () => runSelectionFlow(src, snapshot, mode), '批量生成');
+    }
+  }
+
+  // 勾选信息快照：一键重试时复用，无需用户重新勾选
+  function snapshotSelection(chars) {
+    return (chars || []).map((c) => ({
+      name: c.name,
+      checked: !!c.checked,
+      costumes: Array.isArray(c.costumes) ? c.costumes.map((x) => ({ name: x.name, checked: !!x.checked })) : null,
+    }));
+  }
+
+  // 批量生成完整流程：生成 + 按开关自动重试未完成项
+  async function runSelectionFlow(source, charSelections, mode) {
+    const res = await runSelection(source, charSelections, mode);
     if (res && res.started && !res.cancelled) {
       try {
-        await autoRetryFailed(src, mode);
+        await autoRetryFailed(source, mode);
       } catch (e) {
         logWarn('自动重试异常：' + (e && e.message ? e.message : e));
       }
     }
+    return res;
   }
 
   // 按勾选的角色×服装导出（未展开服装的角色=其全部服装）
@@ -2607,14 +2701,6 @@
     if (run.active) return { started: false, cancelled: false };
     if (autoRetryActive && !opts.retrying) {
       logWarn('自动重试进行中，请等待完成后再开始新的批量任务');
-      return { started: false, cancelled: false };
-    }
-    if (siteBatchRunning()) {
-      alert('原站差分正在生成中，请等待其完成。');
-      return { started: false, cancelled: false };
-    }
-    if (typeof window.JSZip === 'undefined') {
-      alert('JSZip 未加载，无法打包。');
       return { started: false, cancelled: false };
     }
     // 未勾选的模型直接跳过，不进入等待/生成队列
@@ -2631,11 +2717,21 @@
       logWarn('没有勾选任何可生成的模型 / 服装，已取消本次任务');
       return { started: false, cancelled: false };
     }
+    const retrySelections = snapshotSelection(pending);
+    const retryRun = () => runSelectionFlow(source, retrySelections, mode);
+    if (siteBatchRunning()) {
+      showFailure('原站差分正在生成中，请等待其完成后再重试。', retryRun, '批量生成');
+      return { started: false, cancelled: false };
+    }
+    if (typeof window.JSZip === 'undefined') {
+      showFailure('JSZip 未加载，无法打包。', retryRun, '批量生成');
+      return { started: false, cancelled: false };
+    }
     // 开始新任务前先导出上次未处理的打包队列，避免旧结果被覆盖
     if (!opts.zip && packQueue.count) {
       const okFlush = await flushPackQueue('开始新任务前自动打包');
       if (!okFlush) {
-        alert('上次未打包的结果导出失败，请先点击「直接打包」重试。');
+        showFailure('上次未打包的结果导出失败，请先重新打包。', () => packNow(), '导出打包队列');
         return { started: false, cancelled: false };
       }
     }
@@ -2953,6 +3049,7 @@
 
       // 有未完成项：不自动下载，结果暂存打包队列，等待用户重试或「直接打包」
       if (failed.length || skipped.length) {
+        clearFailure(); // 操作本身已成功完成，关闭旧的失败提示
         const queued = adoptPackQueue(zip, source, mode);
         const tail = `完成${notes.length ? '（' + notes.join('，') + '）' : ''}`;
         setProgress(done, 0, queued ? `${tail} · 结果待打包` : `${tail} · 暂无可打包内容，请重试失败项`);
@@ -2968,10 +3065,17 @@
       downloadBlob(out, '勾选角色服装差分.zip');
       setProgress(done, 0, '完成');
       logInfo(`批量完成：共生成 ${done} 张，角色 ${pending.length} 个，全部成功`);
+      clearFailure();
       setRunResult(failed, skipped);
       return { started: true, cancelled: false };
     } catch (err) {
-      if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') { console.error('[表情差分助手]', err); alert('生成失败：' + (err.message || err)); }
+      const cancelled = !!(err && (err.message === 'Cancelled' || err.name === 'AbortError'));
+      if (!cancelled) {
+        const msg = err && err.message ? err.message : String(err);
+        console.error('[表情差分助手]', err);
+        // 失败提示与「重试」按钮相邻展示；单项重试由清单自身负责
+        if (!opts.retrying) showFailure('批量生成失败：' + msg, retryRun, '批量生成');
+      }
       if (opts.retrying) {
         // 重试被终止：已新增的部分仍保留在打包队列
         adoptPackQueue(zip, source, mode);
@@ -3113,6 +3217,7 @@
         .mini { border:none; background:var(--edp-soft); color:var(--edp-accent); width:22px; height:22px; border-radius:7px;
           cursor:pointer; font-size:13px; line-height:1; transition:background .15s ease; }
         .mini:hover { background:var(--edp-accent-soft); }
+        .mini.wide { width:auto; padding:0 8px; font-size:10px; font-weight:700; }
         .bd { padding:12px; display:flex; flex-direction:column; gap:9px; }
         .collapsed .bd { display:none; }
         .status { font-size:11px; line-height:1.5; color:var(--edp-muted); background:var(--edp-soft); border:1px solid var(--edp-line);
@@ -3213,12 +3318,35 @@
         .pk-cc { background:var(--edp-soft); color:var(--edp-muted); }
         .prog { display:none; flex-direction:column; gap:6px; border:1px solid var(--edp-accent-line); border-radius:11px; padding:9px; background:var(--edp-accent-soft); }
         .prog.open { display:flex; }
+        .fail-bar { display:none; align-items:center; gap:8px; border:1px solid rgba(220,38,38,.35); border-radius:11px;
+          padding:8px 9px; background:rgba(220,38,38,.06); }
+        .fail-bar.open { display:flex; }
+        .fb-main { flex:1; min-width:0; }
+        .fb-title { font-size:10px; font-weight:700; color:#dc2626; letter-spacing:.02em; }
+        .fb-text { margin-top:1px; font-size:11px; line-height:1.5; color:var(--edp-text); word-break:break-all; }
+        .fb-retry { flex:none; border:none; border-radius:8px; background:#dc2626; color:#fff; font-size:11px; font-weight:700;
+          padding:6px 12px; cursor:pointer; transition:filter .15s ease; }
+        .fb-retry:hover:not(:disabled) { filter:brightness(1.06); }
+        .fb-retry:disabled { opacity:.55; cursor:not-allowed; }
+        .fb-retry.loading::before { content:''; display:inline-block; width:9px; height:9px; margin-right:5px;
+          border:2px solid rgba(255,255,255,.45); border-top-color:#fff; border-radius:50%;
+          animation:edp-spin .7s linear infinite; vertical-align:-1px; }
+        @keyframes edp-spin { to { transform:rotate(360deg); } }
+        .pk-error, .pv-error { display:flex; align-items:center; gap:8px; color:#dc2626; font-size:11px; line-height:1.5; }
+        .pk-error { padding:6px 0 6px 2px; }
+        .pv-error { padding:2px 0; }
+        .pk-error span, .pv-error span { flex:1; min-width:0; word-break:break-all; }
         .result-detail { display:none; border:1px solid var(--edp-line); border-radius:11px; background:var(--edp-card); overflow:hidden; }
         .result-detail.open { display:block; }
         .rd-head { display:flex; align-items:center; gap:6px; padding:6px 9px; font-size:11px; font-weight:700;
           color:var(--edp-accent); background:var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
         .rd-head .sp { flex:1; }
         .rd-body { max-height:170px; overflow:auto; padding:6px 9px; font-size:11px; line-height:1.6; color:var(--edp-muted); }
+        .rd-foot { display:flex; padding:6px 9px; border-top:1px solid var(--edp-line); }
+        .rd-all { flex:1; border:none; border-radius:8px; background:var(--edp-accent); color:#fff; font-size:11px;
+          font-weight:700; height:26px; cursor:pointer; transition:filter .15s ease; }
+        .rd-all:hover:not(:disabled) { filter:brightness(1.06); }
+        .rd-all:disabled { opacity:.45; cursor:not-allowed; }
         .rd-sec { margin:2px 0 6px; }
         .rd-sec b { color:var(--edp-text); }
         .rd-item { display:flex; align-items:flex-start; gap:6px; word-break:break-all; }
@@ -3291,12 +3419,22 @@
               <button class="act danger" id="btnCancel">终止</button>
             </div>
           </div>
+          <div class="fail-bar" id="failBar">
+            <div class="fb-main">
+              <div class="fb-title" id="failTitle">操作失败</div>
+              <div class="fb-text" id="failText"></div>
+            </div>
+            <button class="fb-retry" id="failRetry" title="按相同参数重新执行上一次失败的操作">重试</button>
+          </div>
           <div class="result-detail" id="resultDetail">
             <div class="rd-head">本次未完成项<span class="sp"></span>
               <button class="mini" id="rdCopy" title="复制清单">⧉</button>
               <button class="mini" id="rdClose" title="关闭">×</button>
             </div>
             <div class="rd-body" id="rdBody"></div>
+            <div class="rd-foot">
+              <button class="rd-all" id="rdRetryAll" title="一键重试全部未完成项">↻ 重试全部未完成项</button>
+            </div>
           </div>
           <div class="pack-bar" id="packBar">
             <span id="packInfo">待打包 0 张</span>
@@ -3361,6 +3499,10 @@
     ui.btnPause = root.getElementById('btnPause');
     ui.resultDetail = root.getElementById('resultDetail');
     ui.rdBody = root.getElementById('rdBody');
+    ui.rdRetryAll = root.getElementById('rdRetryAll');
+    ui.failBar = root.getElementById('failBar');
+    ui.failText = root.getElementById('failText');
+    ui.failBtn = root.getElementById('failRetry');
     ui.packBar = root.getElementById('packBar');
     ui.packInfo = root.getElementById('packInfo');
     ui.packBtn = root.getElementById('packBtn');
@@ -3422,8 +3564,20 @@
     }
 
     // 事件
-    ui.btnSmart.addEventListener('click', () => runBatch());
-    ui.btnScope.addEventListener('click', () => runScope());
+    ui.btnSmart.addEventListener('click', () => {
+      runBatch().catch((e) => {
+        const msg = e && e.message ? e.message : String(e);
+        logWarn('智能匹配并生成异常：' + msg);
+        showFailure('生成失败：' + msg, () => runBatch(), '智能匹配并生成');
+      });
+    });
+    ui.btnScope.addEventListener('click', () => {
+      runScope().catch((e) => {
+        const msg = e && e.message ? e.message : String(e);
+        logWarn('范围下载异常：' + msg);
+        showFailure('下载失败：' + msg, () => runScope(), '范围下载');
+      });
+    });
     ui.btnCancel.addEventListener('click', () => run.ac && run.ac.abort());
     ui.btnPause.addEventListener('click', () => {
       if (!run.active) return;
@@ -3431,8 +3585,12 @@
       setPauseUI(run.paused);
       if (run.paused) ui.progText.textContent = '已暂停 · 站点已恢复交互，点「继续」从断点恢复';
     });
-    ui.btnPreview.addEventListener('click', togglePreview);
-    ui.btnPickChars.addEventListener('click', openPicker);
+    ui.btnPreview.addEventListener('click', () => {
+      togglePreview().catch((e) => setPreviewError('预览失败：' + (e && e.message ? e.message : e)));
+    });
+    ui.btnPickChars.addEventListener('click', () => {
+      openPicker().catch((e) => logWarn('打开选择器异常：' + (e && e.message ? e.message : e)));
+    });
     // 未完成项清单：关闭 / 复制
     root.getElementById('rdClose').addEventListener('click', () => hideRunResult());
     root.getElementById('rdCopy').addEventListener('click', async () => {
@@ -3474,7 +3632,18 @@
       }, 1500);
     });
     // 打包队列：直接打包当前队列（失败项重试后会自动加入该队列）
-    ui.packBtn.addEventListener('click', () => packNow());
+    ui.packBtn.addEventListener('click', () => {
+      packNow().catch((e) => {
+        const msg = e && e.message ? e.message : String(e);
+        logWarn('打包异常：' + msg);
+        showFailure('打包失败：' + msg, () => packNow(), '直接打包');
+      });
+    });
+    // 一键重试：相邻失败提示的重试按钮 + 结果清单的全部重试
+    ui.failBtn.addEventListener('click', () => retryFailure());
+    ui.rdRetryAll.addEventListener('click', () => {
+      retryAllFailed().catch((e) => logWarn('一键重试异常：' + (e && e.message ? e.message : e)));
+    });
     ui.sizePresets.querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
         const s = b.getAttribute('data-size');
@@ -3553,9 +3722,25 @@
     });
   }
 
-  function setPreviewText(text) {
+  // 预览失败提示 + 相邻重试按钮
+  function setPreviewError(text) {
     ui.preview.classList.add('open');
-    ui.preview.textContent = text;
+    ui.preview.textContent = '';
+    const box = document.createElement('div');
+    box.className = 'pv-error';
+    const span = document.createElement('span');
+    span.textContent = text;
+    const btn = document.createElement('button');
+    btn.className = 'fb-retry';
+    btn.textContent = '重试';
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      closePreview();
+      togglePreview();
+    });
+    box.appendChild(span);
+    box.appendChild(btn);
+    ui.preview.appendChild(box);
   }
 
   async function togglePreview() {
@@ -3565,14 +3750,14 @@
     }
     const state = readPageState();
     if (!state) {
-      setPreviewText('未检测到模型（请先选择角色与模型）。');
+      setPreviewError('未检测到模型（请先选择角色与模型）。');
       return;
     }
     if (!state.expressions.length) {
       // 无表情模型：列出全部姿势，同样可预览和下载单帧
       const motionKeys = state.motions ? Object.keys(state.motions) : [];
       if (!motionKeys.length) {
-        setPreviewText('该模型没有可用动作。');
+        setPreviewError('该模型没有可用动作。');
         return;
       }
       ui.preview.classList.add('open');
@@ -3588,7 +3773,8 @@
       });
       renderPreview(matches, state.expressions.length, state);
     } catch (e) {
-      ui.preview.textContent = '预览失败：' + (e && e.message);
+      const msg = e && e.message ? e.message : String(e);
+      setPreviewError('预览失败：' + msg);
     } finally {
       matching = false;
     }
@@ -3625,15 +3811,20 @@
   async function downloadMatchFrame(state, motion, expr) {
     if (run.active || matching || previewBusy) return;
     previewBusy = true;
+    const retryFrame = () => downloadMatchFrame(state, motion, expr);
     try {
       if (motion) state.handle.internalPlayMotion(motion);
       await applyExpression(state, expr);
       await stabilize(state, new AbortController().signal, motion, expr);
       const { w: outW, h: outH } = getOutputSize();
       const blob = await captureFrame(state, outW, outH, frameZoomFor(state, outW, outH, null));
-      if (blob) downloadBlob(blob, `${sanitize(state.selectedModel)}_${shortFileName({ motion, expr })}`);
+      if (!blob) throw Error('截图未生成有效图片');
+      downloadBlob(blob, `${sanitize(state.selectedModel)}_${shortFileName({ motion, expr })}`);
+      clearFailure();
     } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
       console.warn('[表情差分助手] 单帧下载失败', e);
+      showFailure('单帧下载失败：' + msg, retryFrame, '单帧下载');
     } finally {
       previewBusy = false;
     }
@@ -3773,6 +3964,7 @@
 
   // 隐藏「本次未完成项」清单
   function hideRunResult() {
+    displayedResult = { failed: [], skipped: [] };
     if (!ui.resultDetail) return;
     ui.resultDetail.classList.remove('open');
     if (ui.rdBody) ui.rdBody.textContent = '';
@@ -3791,9 +3983,12 @@
     if (!ui.resultDetail || !ui.rdBody) return;
     const bad = (Array.isArray(failed) ? failed : []).filter(Boolean);
     const skip = (Array.isArray(skipped) ? skipped : []).filter(Boolean);
+    displayedResult = { failed: bad, skipped: skip };
+    const retryableCount = [...bad, ...skip].filter((x) => x && x.retryable).length;
     ui.rdBody.textContent = '';
     if (!bad.length && !skip.length) {
       ui.resultDetail.classList.remove('open');
+      if (ui.rdRetryAll) ui.rdRetryAll.disabled = true;
       return;
     }
     const addSection = (title, items, cls) => {
@@ -3816,7 +4011,13 @@
           btn.textContent = '重试并入包';
           btn.title = '重新生成该模型，结果加入打包队列';
           btn.disabled = !!run.active || autoRetryActive;
-          btn.addEventListener('click', () => retryResultItem(item));
+          btn.addEventListener('click', () => {
+            Promise.resolve(retryResultItem(item)).catch((e) => {
+              const msg = e && e.message ? e.message : String(e);
+              logWarn('重试并入包异常：' + msg);
+              showFailure('重试失败：' + msg, () => retryResultItem(item), '重试并入包');
+            });
+          });
           row.appendChild(btn);
         }
         sec.appendChild(row);
@@ -3826,11 +4027,110 @@
     addSection('生成失败', bad, 'bad');
     addSection('卡顿跳过', skip, 'skip');
     ui.resultDetail.classList.add('open');
+    if (ui.rdRetryAll) {
+      ui.rdRetryAll.disabled = !retryableCount || !!run.active || autoRetryActive;
+      ui.rdRetryAll.title = retryableCount
+        ? '一键重试全部未完成项'
+        : '当前清单为单模型结果，请使用上方失败提示的重试按钮';
+    }
   }
 
   function zipFileCount(zip) {
     if (!zip) return 0;
     return Object.keys(zip.files).filter((k) => !zip.files[k].dir).length;
+  }
+
+  /* ---------------- 失败提示 + 一键重试 ---------------- */
+
+  let failureState = null; // { message, retryFn, label }
+  let retryBusy = false;
+
+  // 显示/更新失败提示（按钮与错误文案相邻）
+  function showFailure(message, retryFn, label = '上一次操作') {
+    failureState = { message: String(message || '操作失败'), retryFn, label };
+    if (!ui.failBar) return;
+    if (ui.failText) ui.failText.textContent = failureState.message;
+    ui.failBar.classList.add('open');
+    if (ui.failBtn) {
+      ui.failBtn.disabled = false;
+      ui.failBtn.classList.remove('loading');
+      ui.failBtn.textContent = '重试';
+      ui.failBtn.title = `重新执行：${label}`;
+    }
+  }
+
+  // 操作成功：自动关闭失败提示，回到正常流程界面
+  function clearFailure() {
+    failureState = null;
+    if (!ui.failBar) return;
+    ui.failBar.classList.remove('open');
+    if (ui.failText) ui.failText.textContent = '';
+    if (ui.failBtn) {
+      ui.failBtn.disabled = false;
+      ui.failBtn.classList.remove('loading');
+      ui.failBtn.textContent = '重试';
+    }
+  }
+
+  // 点击重试：重新执行上次失败的完整操作（参数已保存在 retryFn 中）
+  async function retryFailure() {
+    if (retryBusy || !failureState) return;
+    if (run.active || matching || autoRetryActive) {
+      logWarn('当前有任务进行中，请等待完成后再重试');
+      return;
+    }
+    const op = failureState;
+    retryBusy = true;
+    if (ui.failBtn) {
+      ui.failBtn.disabled = true;
+      ui.failBtn.classList.add('loading');
+      ui.failBtn.textContent = '重试中…';
+    }
+    logInfo(`一键重试：${op.label}｜${op.message}`);
+    try {
+      await op.retryFn();
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      logWarn(`一键重试失败：${msg}`);
+      if (failureState === op) showFailure(`重试失败：${msg}`, op.retryFn, op.label);
+    } finally {
+      retryBusy = false;
+      if (failureState && ui.failBtn) {
+        ui.failBtn.disabled = false;
+        ui.failBtn.classList.remove('loading');
+        ui.failBtn.textContent = '重试';
+      }
+    }
+  }
+
+  // 清单批量重试：手动触发时不受自动重试开关限制
+  async function retryAllFailed() {
+    if (run.active || autoRetryActive || retryBusy) {
+      logWarn('当前有任务正在生成，请稍后再一键重试');
+      return;
+    }
+    const shown = [...displayedResult.failed, ...displayedResult.skipped].filter((x) => x && x.retryable);
+    const inBatch = shown.every((it) => batchResult.failed.includes(it) || batchResult.skipped.includes(it));
+    if (!shown.length || !inBatch) {
+      logWarn('当前清单没有可一键重试的未完成项');
+      return;
+    }
+    if (typeof window.JSZip === 'undefined') {
+      showFailure('JSZip 未加载，无法重试并加入打包队列。', () => retryAllFailed(), '重试未完成项');
+      return;
+    }
+    batchResult.attempts = new Map(); // 手动一键重试重置上限，每项最多再试 3 次
+    logInfo(`一键重试未完成项：${batchResult.failed.length + batchResult.skipped.length} 项`);
+    if (ui.rdRetryAll) ui.rdRetryAll.disabled = true;
+    try {
+      await autoRetryFailed(batchResult.source || packQueue.source || 'gbp', batchResult.mode || 'smart', { force: true });
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      logWarn('一键重试失败：' + msg);
+      showFailure('一键重试失败：' + msg, () => retryAllFailed(), '重试未完成项');
+    } finally {
+      if (ui.rdRetryAll) ui.rdRetryAll.disabled = false;
+    }
   }
 
   // 刷新打包队列条（有内容时显示「直接打包」）
@@ -3888,6 +4188,7 @@
       logWarn('打包队列为空，无需打包');
       return;
     }
+    const retryPack = () => packNow();
     const n = packQueue.count;
     if (ui.packBtn) {
       ui.packBtn.disabled = true;
@@ -3900,8 +4201,11 @@
       packQueue.zip = null;
       packQueue.count = 0;
       logInfo(`已直接打包 ${n} 张结果`);
+      clearFailure();
     } catch (e) {
-      logWarn('打包失败：' + (e && e.message ? e.message : e));
+      const msg = e && e.message ? e.message : String(e);
+      logWarn('打包失败：' + msg);
+      showFailure('打包失败：' + msg, retryPack, '直接打包');
     } finally {
       if (ui.packBtn) {
         ui.packBtn.textContent = '直接打包';
@@ -3926,16 +4230,18 @@
   // 重试单个未完成模型：生成结果直接加入打包队列
   async function retryResultItem(item, opts = {}) {
     if (!item || !item.retryable) return { skipped: true, cancelled: false };
+    const retrySelf = () => retryResultItem(item, opts);
     if (run.active || (autoRetryActive && !opts.auto)) {
       logWarn('当前有任务正在生成，请稍后再重试该模型');
+      showFailure('当前有任务正在生成，请等待完成后再重试该模型。', retrySelf, '重试并入包');
       return { skipped: true, cancelled: false };
     }
     if (typeof window.JSZip === 'undefined') {
-      alert('JSZip 未加载，无法加入打包队列。');
+      showFailure('JSZip 未加载，无法加入打包队列。', retrySelf, '重试并入包');
       return { skipped: true, cancelled: false };
     }
     if (siteBatchRunning()) {
-      alert('原站差分正在生成中，请等待其完成。');
+      showFailure('原站差分正在生成中，请等待其完成。', retrySelf, '重试并入包');
       return { skipped: true, cancelled: false };
     }
     // 先从清单移除目标项；若再次失败会以新状态重新加入，避免重复条目
@@ -3969,26 +4275,31 @@
     }
     setRunResult(batchResult.failed, batchResult.skipped);
     refreshPackBar();
+    if (!isItemStillFailing(item)) clearFailure();
     return { skipped: false, cancelled: !!(res && res.cancelled), started: !!(res && res.started) };
   }
 
   // 自动重试所有未完成项：逐项执行，每项最多 3 次，开关关闭时立即停止
-  async function autoRetryFailed(source, mode) {
+  // opts.force：手动「一键重试」，不受自动重试开关限制
+  async function autoRetryFailed(source, mode, opts = {}) {
     const MAX = 3;
-    if (autoRetryActive || run.active || matching || !autoRetryEnabled()) return;
+    const force = !!opts.force;
+    const tag = force ? '一键重试' : '自动重试';
+    const enabled = () => force || autoRetryEnabled();
+    if (autoRetryActive || run.active || matching || !enabled()) return;
     if (!batchResult.failed.length && !batchResult.skipped.length) return;
     if (siteBatchRunning()) {
-      logWarn('原站差分正在生成中，暂时跳过自动重试（未完成项仍保留在清单中）');
+      logWarn('原站差分正在生成中，暂时跳过重试（未完成项仍保留在清单中）');
       return;
     }
     autoRetryActive = true;
     refreshPackBar();
-    setRunResult(batchResult.failed, batchResult.skipped); // 自动重试期间禁用清单按钮
+    setRunResult(batchResult.failed, batchResult.skipped); // 重试期间禁用清单按钮
     const attempts = batchResult.attempts || (batchResult.attempts = new Map());
-    logInfo(`自动重试开始：未完成 ${batchResult.failed.length + batchResult.skipped.length} 项，单项最多 ${MAX} 次，开关=${autoRetryEnabled() ? '开' : '关'}`);
+    logInfo(`${tag}开始：未完成 ${batchResult.failed.length + batchResult.skipped.length} 项，单项最多 ${MAX} 次${force ? '（手动触发）' : `，开关=${autoRetryEnabled() ? '开' : '关'}`}`);
     try {
       let round = 0;
-      while (round < MAX && autoRetryEnabled()) {
+      while (round < MAX && enabled()) {
         round++;
         const seen = new Set();
         const targets = [];
@@ -4005,14 +4316,14 @@
           targets.push(it);
         }
         if (!targets.length) break;
-        logInfo(`自动重试第 ${round} 轮：${targets.length} 项待处理`);
+        logInfo(`${tag}第 ${round} 轮：${targets.length} 项待处理`);
         for (let i = 0; i < targets.length; i++) {
-          if (!autoRetryEnabled()) {
-            logInfo('自动重试已关闭，剩余未完成项保留在清单中');
+          if (!enabled()) {
+            logInfo(`${tag}已关闭，剩余未完成项保留在清单中`);
             return;
           }
           if (siteBatchRunning()) {
-            logWarn('原站差分正在生成中，已暂停自动重试（未完成项保留在清单中）');
+            logWarn('原站差分正在生成中，已暂停重试（未完成项保留在清单中）');
             return;
           }
           const it = targets[i];
@@ -4020,12 +4331,12 @@
           const n = (attempts.get(key) || 0) + 1;
           attempts.set(key, n);
           const label = it.costume ? `${it.char} / ${it.costume}` : it.char;
-          const prefix = `自动重试 ${n}/${MAX}（${i + 1}/${targets.length}）`;
+          const prefix = `${tag} ${n}/${MAX}（${i + 1}/${targets.length}）`;
           setProgLabel(`${prefix}：${label}`);
           logInfo(`${prefix}：${label}${it.msg ? `｜上次原因：${it.msg}` : ''}`);
-          const res = await retryResultItem(it, { auto: true, progressPrefix: `自动重试 ${n}/${MAX}` });
+          const res = await retryResultItem(it, { auto: true, progressPrefix: `${tag} ${n}/${MAX}` });
           if (res && res.cancelled) {
-            logWarn(`自动重试已终止：${label}`);
+            logWarn(`${tag}已终止：${label}`);
             return;
           }
           const still = isItemStillFailing(it);
@@ -4035,24 +4346,24 @@
       const remaining = [...batchResult.failed, ...batchResult.skipped].filter((x) => x && x.retryable);
       if (!remaining.length) {
         if (packQueue.count) {
-          logInfo(`自动重试完成：全部未完成项已补齐，打包队列共 ${packQueue.count} 张`);
-          setProgLabel(`自动重试完成 · 打包队列共 ${packQueue.count} 张，可直接打包`);
+          logInfo(`${tag}完成：全部未完成项已补齐，打包队列共 ${packQueue.count} 张`);
+          setProgLabel(`${tag}完成 · 打包队列共 ${packQueue.count} 张，可直接打包`);
         } else {
-          logInfo('自动重试完成：未完成项已处理');
-          setProgLabel('自动重试完成');
+          logInfo(`${tag}完成：未完成项已处理`);
+          setProgLabel(`${tag}完成`);
         }
         return;
       }
       const exhausted = remaining.every((it) => (attempts.get(`${it.char}|${it.costume || ''}`) || 0) >= MAX);
       if (exhausted) {
-        logWarn(`自动重试已达上限 ${MAX} 次：仍有 ${remaining.length} 项未完成，可手动重试`);
-        setProgLabel(`自动重试已达上限 ${MAX} 次 · 仍有 ${remaining.length} 项未完成`);
-      } else if (!autoRetryEnabled()) {
-        logInfo('自动重试已关闭，剩余未完成项保留在清单中');
-        setProgLabel(`自动重试已关闭 · 仍有 ${remaining.length} 项未完成`);
+        logWarn(`${tag}已达上限 ${MAX} 次：仍有 ${remaining.length} 项未完成，可手动重试`);
+        setProgLabel(`${tag}已达上限 ${MAX} 次 · 仍有 ${remaining.length} 项未完成`);
+      } else if (!enabled()) {
+        logInfo(`${tag}已关闭，剩余未完成项保留在清单中`);
+        setProgLabel(`${tag}已关闭 · 仍有 ${remaining.length} 项未完成`);
       } else {
-        logWarn(`自动重试结束：仍有 ${remaining.length} 项未完成`);
-        setProgLabel(`自动重试结束 · 仍有 ${remaining.length} 项未完成`);
+        logWarn(`${tag}结束：仍有 ${remaining.length} 项未完成`);
+        setProgLabel(`${tag}结束 · 仍有 ${remaining.length} 项未完成`);
       }
     } finally {
       autoRetryActive = false;
