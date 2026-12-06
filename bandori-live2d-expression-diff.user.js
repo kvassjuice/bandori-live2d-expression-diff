@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.2.0
+// @version      3.2.1
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -747,6 +747,33 @@
     }
     try {
       if (app.render) app.render();
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  // 站点查看器是否仍显示「Now Loading」遮罩（后台加载慢时用于区分"加载中"与"模型丢失"）
+  function siteViewerLoading() {
+    try {
+      const canvas = findViewerCanvas();
+      if (!canvas) return false;
+      const box = canvas.closest('.relative') || canvas.parentElement;
+      return !!(box && /now\s*loading/i.test(box.textContent || ''));
+    } catch {
+      return false;
+    }
+  }
+
+  // 即使导出组件状态暂时不可读，也尽量找到当前画布的应用并重绘
+  function forceRenderViewer() {
+    try {
+      const canvas = findViewerCanvas();
+      if (!canvas) return;
+      const fiber = fiberOf(canvas);
+      if (!fiber) return;
+      const found = findViewerHandle(fiber);
+      const app = found && found.handle && found.handle.getApp && found.handle.getApp();
+      forceRender(app);
     } catch {
       /* 忽略 */
     }
@@ -2260,13 +2287,21 @@
   }
 
   // 等待指定模型加载完成；无表情模型同样返回（按姿势截图），超时抛错
-  async function waitForModel(costumeText, signal, timeoutMs = 10000) {
-    // 模型正常 1-3 秒就绪；这里最多等 10 秒，超时交给上层跳过该任务，避免整批被单套服装拖住
-    const deadline = Date.now() + timeoutMs;
+  // 站点「Now Loading」遮罩未消失前不算就绪：后台标签页加载明显更慢，避免截到半成品
+  async function waitForModel(costumeText, signal, timeoutMs = 10000, opts = {}) {
+    const start = Date.now();
+    const deadline = start + timeoutMs;
     let nullSince = 0;
     let logged = false;
+    let lastLoadingLog = 0;
     while (Date.now() < deadline) {
       if (signal.aborted) throw Error('Cancelled');
+      try {
+        if (opts.onTick) opts.onTick();
+      } catch {
+        /* 忽略 */
+      }
+      const loading = siteViewerLoading();
       const st = readPageState();
       // 触发器文本也算切换成功的信号：部分静态/无动作模型不会写 selectedModel
       let trigTxt = '';
@@ -2279,13 +2314,22 @@
         !!(st && st.selectedModel === costumeText) ||
         (!!trigTxt && (trigTxt === costumeText || trigTxt.includes(costumeText) || costumeText.includes(trigTxt)));
       // 注意：不再要求 motions/expressions 非空——无表情/无动作模型也要能截一张
-      if (st && nameMatched) return st;
-      // 舞台空了（模型被卸载/加载失败）超过 8 秒直接报错，快速进入下一个任务
-      if (!st) {
+      if (st && nameMatched && !loading) return st;
+      if (loading) {
+        // 站点仍在加载：重置"模型丢失"计时，主动重绘并定期提示，避免被看门狗误判
+        nullSince = 0;
+        forceRenderViewer();
+        if (Date.now() - lastLoadingLog > 8000) {
+          lastLoadingLog = Date.now();
+          const sec = Math.round((Date.now() - start) / 1000);
+          logInfo(`模型仍在加载（${sec} 秒）：${costumeText}${document.hidden ? '｜后台标签页加载较慢，继续等待' : ''}`);
+        }
+      } else if (!st) {
         if (!nullSince) nullSince = Date.now();
-        if (Date.now() - nullSince > 8000) {
+        if (Date.now() - nullSince > (document.hidden ? 15000 : 8000)) {
           throw Error('页面模型已丢失（舞台为空）');
         }
+        forceRenderViewer();
       } else {
         nullSince = 0;
         // 后台/最小化时 rAF 暂停：主动渲染，确保模型加载与状态落地
@@ -2297,7 +2341,7 @@
       }
       if (!logged) {
         logged = true;
-        logInfo(`等待模型加载：${costumeText}`);
+        logInfo(`等待模型加载：${costumeText}${document.hidden ? '（后台）' : ''}`);
       }
       // 后台标签页 setTimeout 被节流：用 workerSleep 精确轮询，避免检测滞后误判超时
       await workerSleep(300);
@@ -2654,8 +2698,15 @@
           // 每次迭代都重新定位角色下拉：切后台/DOM 重建后旧引用会失效
           const charTrig = charSelectTrigger() || charTrigger;
           if (!charTrig) throw Error('角色下拉框丢失');
-          await selectDropdownOption(charTrig, c.name, { tries: 3 });
-          await workerSleep(600);
+          // 已经是当前角色时不再重复点选，避免打断正在进行的模型加载
+          const curCharTxt = (charTrig.textContent || '').trim();
+          const charAlready = !!curCharTxt && (curCharTxt === c.name || curCharTxt.includes(c.name) || c.name.includes(curCharTxt));
+          if (charAlready) {
+            logInfo(`角色「${c.name}」已是当前角色，跳过重复切换`);
+          } else {
+            await selectDropdownOption(charTrig, c.name, { tries: 3 });
+            await workerSleep(600);
+          }
           // 已展开并加载过：用勾选结果；否则重新读取（多轮重试），避免加载未完成就误判为空
           if (c.costumes && c.costumes.length) {
             costumes = c.costumes.filter((x) => x.checked).map((x) => x.name);
@@ -2706,6 +2757,11 @@
                 lastTick = Date.now();
                 return;
               }
+              // 站点显示 Now Loading 时属于正常加载（后台可能很慢），不计入卡死
+              if (siteViewerLoading()) {
+                lastTick = Date.now();
+                return;
+              }
               if (Date.now() - lastTick > 25000) {
                 taskAc.skip = true;
                 try {
@@ -2719,8 +2775,23 @@
             let costumeFiles = 0; // 本套服装已生成图片数（供跳过判定使用）
             try {
               const ctNow = costumeSelectTrigger();
-              await selectDropdownOption(ctNow, cname, { tries: 2, retryDelay: 400, waitMs: 1200 });
-              const state = await waitForModel(cname, tsig, 10000);
+              // 已经是目标服装时不再重复点选，避免打断仍在进行的加载（后台尤其明显）
+              const curCostTxt = (ctNow?.textContent || '').trim();
+              const costAlready =
+                !!curCostTxt && (curCostTxt === cname || curCostTxt.includes(cname) || cname.includes(curCostTxt));
+              if (costAlready) {
+                logInfo(`服装「${cname}」已是当前模型，跳过重复切换，直接等待加载完成`);
+              } else {
+                await selectDropdownOption(ctNow, cname, { tries: 2, retryDelay: 400, waitMs: 1200 });
+              }
+              // 后台标签页模型/贴图加载明显更慢：放宽等待，并通过 onTick 续期卡死看门狗
+              const waitMs = document.hidden ? 45000 : 15000;
+              const state = await waitForModel(cname, tsig, waitMs, {
+                onTick: () => {
+                  lastTick = Date.now();
+                  watchdog.touch();
+                },
+              });
               lastTick = Date.now();
               // 每套服装加载后重新挂载保活泵：换模型会销毁旧的 PIXI app，
               // 只在开始时启动一次会导致 keepAlive 挂在失效的 app 上（或根本没启动），
@@ -2827,7 +2898,7 @@
             } catch (e) {
               if (e && e.message === 'Cancelled' && !taskAc.skip) throw e;
               const msg = e && e.message ? e.message : String(e);
-              const switchFailed = /模型未切换|模型已丢失/.test(msg);
+              const switchFailed = /模型未切换|模型已丢失|仍在加载/.test(msg);
               if (taskAc.skip) {
                 skipped.push({ char: c.name, costume: cname, msg: '卡顿无响应，已跳过', kind: 'skip', retryable: true });
                 logWarn(`服装「${cname}」卡顿，已跳过并继续后续任务`);
