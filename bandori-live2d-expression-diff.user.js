@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.0.11
+// @version      3.0.12
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放、逐帧按头部宽度归一化的半身构图（含离群尺寸自动校正）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1703,6 +1703,7 @@
     let total = tasks.length;
     let zip = null;
     const loose = [];
+    const skipped = [];
     const watchdog = startStallWatchdog();
     run.currentModel = state.selectedModel || '';
 
@@ -1748,40 +1749,81 @@
         run.currentStep = taskLabel(task);
         setProgress(done, tasks.length, taskLabel(task));
 
-        // 睡眠/挂起恢复：若单帧耗时异常（>60s），说明中途被系统挂起，
-        // 丢弃该帧重做一次，避免截到过期或半成品画面。
-        let blob = null;
-        let short = null;
-        for (let attempt = 0; attempt < 2 && !blob; attempt++) {
-          const t0 = Date.now();
-          if (task.motion) state.handle.internalPlayMotion(task.motion);
-          await applyExpression(state, task.expr);
-          await stabilize(state, signal, task.motion, task.expr);
-          if (signal.aborted) throw new Error('Cancelled');
-          // 逐帧构图：按当前画面的头部宽度归一化，消除动作自带缩放/位移
-          const z = frameZoomFor(state, outW, outH, zoom);
-          blob = await captureFrame(state, outW, outH, z);
-          if (keepAlive && keepAlive.paused) keepAlive.paused = false;
-          if (blob && Date.now() - t0 > 60000) {
-            logWarn(`「${taskLabel(task)}」单帧耗时 ${Math.round((Date.now() - t0) / 1000)}s，疑似睡眠中断，重做该帧`);
-            blob = null;
+        // 每个任务独立取消信号：单帧卡死只跳过本帧，队列继续往下走
+        const taskAc = new AbortController();
+        const tsig = taskAc.signal;
+        const onGlobalAbort = () => {
+          try {
+            taskAc.abort();
+          } catch {
+            /* 忽略 */
           }
-          if (!blob) await workerSleep(400);
-        }
-        if (blob) {
-          // 文件名只分配一次，重做不会产生 _2 之类的重复条目
-          if (!short) {
-            short = shortFileName(task);
-            const stem = short.replace(/\.png$/i, '');
-            for (let n = 2; usedNames.has(short); n++) short = `${stem}_${n}.png`;
-            usedNames.add(short);
+        };
+        signal.addEventListener('abort', onGlobalAbort, { once: true });
+        let lastTick = Date.now();
+        const stallTimer = setInterval(() => {
+          if (run.paused) {
+            lastTick = Date.now();
+            return;
           }
-          if (zip) zip.file(`${base}/${short}`, blob);
-          else loose.push({ name: `${base}_${short}`, blob });
+          if (Date.now() - lastTick > 25000) {
+            taskAc.skip = true;
+            try {
+              taskAc.abort();
+            } catch {
+              /* 忽略 */
+            }
+            logWarn(`「${taskLabel(task)}」25 秒无响应，已跳过该帧，继续下一项`);
+          }
+        }, 2000);
+        try {
+          // 睡眠/挂起恢复：若单帧耗时异常（>60s），说明中途被系统挂起，
+          // 丢弃该帧重做一次，避免截到过期或半成品画面。
+          let blob = null;
+          let short = null;
+          for (let attempt = 0; attempt < 2 && !blob; attempt++) {
+            const t0 = Date.now();
+            if (task.motion) state.handle.internalPlayMotion(task.motion);
+            await applyExpression(state, task.expr);
+            await stabilize(state, tsig, task.motion, task.expr);
+            if (tsig.aborted) throw new Error('Cancelled');
+            // 逐帧构图：按当前画面的头部宽度归一化，消除动作自带缩放/位移
+            const z = frameZoomFor(state, outW, outH, zoom);
+            blob = await captureFrame(state, outW, outH, z);
+            if (keepAlive && keepAlive.paused) keepAlive.paused = false;
+            if (blob && Date.now() - t0 > 60000) {
+              logWarn(`「${taskLabel(task)}」单帧耗时 ${Math.round((Date.now() - t0) / 1000)}s，疑似睡眠中断，重做该帧`);
+              blob = null;
+            }
+            if (!blob) await workerSleep(400);
+          }
+          if (blob) {
+            // 文件名只分配一次，重做不会产生 _2 之类的重复条目
+            if (!short) {
+              short = shortFileName(task);
+              const stem = short.replace(/\.png$/i, '');
+              for (let n = 2; usedNames.has(short); n++) short = `${stem}_${n}.png`;
+              usedNames.add(short);
+            }
+            if (zip) zip.file(`${base}/${short}`, blob);
+            else loose.push({ name: `${base}_${short}`, blob });
+          }
+          done++;
+          watchdog.touch();
+          lastTick = Date.now();
+          setProgress(done, tasks.length, taskLabel(task));
+        } catch (e) {
+          if (e && e.message === 'Cancelled' && !taskAc.skip) throw e;
+          if (taskAc.skip) {
+            skipped.push(taskLabel(task));
+            logWarn(`任务「${taskLabel(task)}」卡顿，已跳过并继续`);
+          } else {
+            logWarn(`任务「${taskLabel(task)}」失败：${e && e.message ? e.message : e}`);
+          }
+        } finally {
+          clearInterval(stallTimer);
+          signal.removeEventListener('abort', onGlobalAbort);
         }
-        done++;
-        watchdog.touch();
-        setProgress(done, tasks.length, taskLabel(task));
       }
 
       if (zip) {
@@ -1792,6 +1834,7 @@
         loose.forEach((f, i) => setTimeout(() => downloadBlob(f.blob, f.name), i * 300));
       }
       setProgress(tasks.length, tasks.length, '完成');
+      if (skipped.length) logWarn(`本批因卡顿跳过 ${skipped.length} 帧：`, skipped);
     } catch (err) {
       if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') console.error('[表情差分助手]', err);
       // 终止时把已经截完的部分也打包下载，避免白跑
@@ -2110,7 +2153,7 @@
   async function selectOptionUnlocked(trigger, text, opts = {}) {
     const tries = Math.max(1, opts.tries || 1);
     for (let i = 0; i < tries; i++) {
-      const { opts: list, root } = await openDropdown(trigger);
+      const { opts: list, root } = await openDropdown(trigger, opts.waitMs || 2500);
       let opt = list.find((o) => optionText(o) === text);
       if (!opt) {
         await collectOptionTexts(2000, root);
@@ -2162,9 +2205,9 @@
   }
 
   // 等待指定模型加载完成；无表情模型同样返回（按姿势截图），超时抛错
-  async function waitForModel(costumeText, signal) {
-    // 30 秒足够一般模型加载；缩到 90 秒会让站点异常时看起来像"卡死"
-    const deadline = Date.now() + 30000;
+  async function waitForModel(costumeText, signal, timeoutMs = 10000) {
+    // 模型正常 1-3 秒就绪；这里最多等 10 秒，超时交给上层跳过该任务，避免整批被单套服装拖住
+    const deadline = Date.now() + timeoutMs;
     let nullSince = 0;
     let logged = false;
     while (Date.now() < deadline) {
@@ -2173,11 +2216,11 @@
       if (st && st.selectedModel === costumeText && st.motions && Object.keys(st.motions).length > 0) {
         return st;
       }
-      // 舞台空了（模型被卸载/加载失败）超过 15 秒直接报错，避免长时间无响应
+      // 舞台空了（模型被卸载/加载失败）超过 8 秒直接报错，快速进入下一个任务
       if (!st) {
         if (!nullSince) nullSince = Date.now();
-        if (Date.now() - nullSince > 15000) {
-          throw Error('页面模型已丢失（舞台为空），请重新选择角色/模型后再继续');
+        if (Date.now() - nullSince > 8000) {
+          throw Error('页面模型已丢失（舞台为空）');
         }
       } else {
         nullSince = 0;
@@ -2187,9 +2230,9 @@
         logInfo(`等待模型加载：${costumeText}`);
       }
       // 后台标签页 setTimeout 被节流：用 workerSleep 精确轮询，避免检测滞后误判超时
-      await workerSleep(400);
+      await workerSleep(300);
     }
-    throw Error(`模型加载超时（30 秒）：${costumeText}`);
+    throw Error(`模型未切换（等待 ${Math.round(timeoutMs / 1000)} 秒）`);
   }
 
   /* ===================== 角色/服装勾选下载 ===================== */
@@ -2460,6 +2503,7 @@
       const costTrigger = costumeSelectTrigger();
       if (!charTrigger || !costTrigger) throw Error('未找到角色/服装下拉框');
       const failed = [];
+      const skipped = []; // 卡顿被自动跳过的任务
       const usedNames = new Set();
       // 角色 / 服装 两级目录：每个角色一个一级文件夹，每套服装一个子文件夹
       const charFolderMap = new Map(); // 角色名 -> 一级目录名
@@ -2515,10 +2559,38 @@
             run.currentStep = cname;
             setProgress(done, 0, `等待模型：${cname}`);
             watchdog.touch();
+            // 单套服装独立的取消信号：卡顿时只跳过当前服装，不中断整批队列
+            const taskAc = new AbortController();
+            const tsig = taskAc.signal;
+            const onGlobalAbort = () => {
+              try {
+                taskAc.abort();
+              } catch {
+                /* 忽略 */
+              }
+            };
+            signal.addEventListener('abort', onGlobalAbort, { once: true });
+            let lastTick = Date.now();
+            const stallTimer = setInterval(() => {
+              if (run.paused) {
+                lastTick = Date.now();
+                return;
+              }
+              if (Date.now() - lastTick > 25000) {
+                taskAc.skip = true;
+                try {
+                  taskAc.abort();
+                } catch {
+                  /* 忽略 */
+                }
+                logWarn(`「${cname}」25 秒无响应，已跳过该任务，自动继续下一套`);
+              }
+            }, 2000);
             try {
               const ctNow = costumeSelectTrigger();
-              await selectDropdownOption(ctNow, cname, { tries: 5, retryDelay: 700 });
-              const state = await waitForModel(cname, signal);
+              await selectDropdownOption(ctNow, cname, { tries: 2, retryDelay: 400, waitMs: 1200 });
+              const state = await waitForModel(cname, tsig, 10000);
+              lastTick = Date.now();
               // 每套服装加载后重新挂载保活泵：换模型会销毁旧的 PIXI app，
               // 只在开始时启动一次会导致 keepAlive 挂在失效的 app 上（或根本没启动），
               // 快速模式因此整批退化成慢速实时等待。
@@ -2567,8 +2639,8 @@
                   const t0 = Date.now();
                   if (task.motion) state.handle.internalPlayMotion(task.motion);
                   await applyExpression(state, task.expr);
-                  await stabilize(state, signal, task.motion, task.expr);
-                  if (signal.aborted) throw Error('Cancelled');
+                  await stabilize(state, tsig, task.motion, task.expr);
+                  if (tsig.aborted) throw Error('Cancelled');
                   const z = frameZoomFor(state, outW, outH, zoom);
                   blob = await captureFrame(state, outW, outH, z);
                   if (keepAlive && keepAlive.paused) keepAlive.paused = false;
@@ -2592,14 +2664,23 @@
                 }
                 setProgress(++done, 0, folder);
                 watchdog.touch();
+                lastTick = Date.now();
               }
               logInfo(`角色「${c.name}」/ 服装「${cname}」：${costumeFiles} 张`);
               if (!costumeFiles) logWarn(`服装「${cname}」未生成任何图片`);
               watchdog.touch();
             } catch (e) {
-              if (e && e.message === 'Cancelled') throw e;
-              failed.push(`${cname}：${e.message || e}`);
-              logWarn(`服装「${cname}」截取失败：${e && e.message ? e.message : e}`);
+              if (e && e.message === 'Cancelled' && !taskAc.skip) throw e;
+              if (taskAc.skip) {
+                skipped.push(cname);
+                logWarn(`服装「${cname}」卡顿，已跳过并继续后续任务`);
+              } else {
+                failed.push(`${cname}：${e.message || e}`);
+                logWarn(`服装「${cname}」截取失败：${e && e.message ? e.message : e}`);
+              }
+            } finally {
+              clearInterval(stallTimer);
+              signal.removeEventListener('abort', onGlobalAbort);
             }
           }
         } catch (e) {
@@ -2617,10 +2698,13 @@
       setProgress(done, 0, '正在打包 ZIP …');
       const out = await zip.generateAsync({ type: 'blob' });
       downloadBlob(out, '勾选角色服装差分.zip');
-      const notes = failed.length ? `失败 ${failed.length} 项` : '';
-      setProgress(done, 0, `完成${notes ? '（' + notes + '）' : ''}`);
-      logInfo(`批量完成：共生成 ${done} 张，角色 ${charSelections.length} 个，失败 ${failed.length} 项`);
+      const notes = [];
+      if (failed.length) notes.push(`失败 ${failed.length} 项`);
+      if (skipped.length) notes.push(`跳过 ${skipped.length} 项`);
+      setProgress(done, 0, `完成${notes.length ? '（' + notes.join('，') + '）' : ''}`);
+      logInfo(`批量完成：共生成 ${done} 张，角色 ${charSelections.length} 个，失败 ${failed.length} 项，卡顿跳过 ${skipped.length} 项`);
       if (failed.length) console.warn('[表情差分助手] 失败项：', failed);
+      if (skipped.length) console.warn('[表情差分助手] 因卡顿跳过的服装：', skipped);
     } catch (err) {
       if (err && err.message !== 'Cancelled' && err.name !== 'AbortError') { console.error('[表情差分助手]', err); alert('生成失败：' + (err.message || err)); }
       // 终止时把已生成的部分也打包下载
