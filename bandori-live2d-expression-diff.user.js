@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.7.1
+// @version      3.7.2
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）与 X/Y 偏移、缩放（与站点「变换」面板双向实时同步）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -4015,9 +4015,9 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头像：截取至肩膀位置">头像</button>
-              <button type="button" data-mode="half" class="on" title="半身像（默认）">半身像</button>
-              <button type="button" data-mode="full" title="全身像：完整不裁切">全身像</button>
+              <button type="button" data-mode="avatar" title="头像：头宽约占画面 70%，截至胸口 / 肩线">头像</button>
+              <button type="button" data-mode="half" class="on" title="半身像（默认）：头宽约占画面 54%，截至腰胯">半身像</button>
+              <button type="button" data-mode="full" title="全身像：完整保留人物，身高约占画面 97%">全身像</button>
               <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
             </div>
             <label class="compose-range">
