@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.8.0
-// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、构图预览按输出尺寸等比渲染、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
+// @version      3.9.0
+// @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览按输出尺寸等比渲染、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -875,6 +875,66 @@
     }
   }
 
+  // 站点视图可能被放大或偏移，固定构图直接截取会裁到肢体。
+  // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含 10% 安全边距），
+  // 结束后立即恢复站点原状；返回恢复函数，失败时返回 null。
+  function fitModelsToStage(app, state) {
+    const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
+    const list = (models || []).filter((m) => m && m.scale && m.position && typeof m.getBounds === 'function');
+    if (!list.length) return null;
+    const screen = (app && (app.screen || (app.renderer && app.renderer.screen))) || { width: 400, height: 400 };
+    const W = Number(screen.width) || 400;
+    const H = Number(screen.height) || 400;
+    const saved = [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const m of list) {
+      let b = null;
+      try {
+        b = m.getBounds();
+      } catch {
+        b = null;
+      }
+      if (!b || !(b.width > 0) || !(b.height > 0)) continue;
+      minX = Math.min(minX, b.x);
+      minY = Math.min(minY, b.y);
+      maxX = Math.max(maxX, b.x + b.width);
+      maxY = Math.max(maxY, b.y + b.height);
+      saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
+    }
+    if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
+    // 模型已完整位于画布内时无需调整，避免无意义的缩放闪烁
+    if (minX >= 0 && minY >= 0 && maxX <= W && maxY <= H) return null;
+    const bw = maxX - minX;
+    const bh = maxY - minY;
+    const k = Math.min((W * 0.9) / bw, (H * 0.9) / bh);
+    if (!(k > 0) || !Number.isFinite(k)) return null;
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    const dx = W / 2 - cx;
+    const dy = H / 2 - cy;
+    for (const s of saved) {
+      try {
+        s.m.scale.set(s.sx * k, s.sy * k);
+        s.m.position.set(cx + (s.x - cx) * k + dx, cy + (s.y - cy) * k + dy);
+      } catch {
+        /* 忽略单个模型异常 */
+      }
+    }
+    return () => {
+      for (const s of saved) {
+        try {
+          s.m.scale.set(s.sx, s.sy);
+          s.m.position.set(s.x, s.y);
+        } catch {
+          /* 忽略 */
+        }
+      }
+    };
+  }
+
   // 站点查看器是否仍显示「Now Loading」遮罩（后台加载慢时用于区分"加载中"与"模型丢失"）
   function siteViewerLoading() {
     try {
@@ -978,20 +1038,30 @@
     const view = app && (app.view || app.canvas);
     if (!view) return centerText('暂无模型');
     if (!ui.optZoom || !ui.optZoom.checked) return centerText('自动构图已关闭');
-    const sil = measureHeadRect(view);
-    const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue());
-    if (!draw) return centerText('无法测量构图');
+    // 固定构图：先把模型整体放入舞台，避免站点当前缩放/偏移导致肢体被画布裁掉
+    const fit = composeMode !== 'custom' ? fitModelsToStage(app, state) : null;
     try {
-      paintBackground(ctx, W, H, state.backgroundColor);
-    } catch {
-      /* 忽略 */
+      if (fit) forceRender(app);
+      const sil = measureHeadRect(view);
+      const draw = buildFrameDraw(view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue());
+      if (!draw) return centerText('无法测量构图');
+      try {
+        paintBackground(ctx, W, H, state.backgroundColor);
+      } catch {
+        /* 忽略 */
+      }
+      ctx.save();
+      applyMirror(ctx, W, H);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
+      ctx.restore();
+    } finally {
+      if (fit) {
+        fit();
+        forceRender(app);
+      }
     }
-    ctx.save();
-    applyMirror(ctx, W, H);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(view, draw.sx, draw.sy, draw.sw, draw.sh, draw.dx, draw.dy, draw.dw, draw.dh);
-    ctx.restore();
   }
 
   async function captureFrame(state, W, H) {
@@ -1000,11 +1070,26 @@
     const view = app.view || app.canvas;
     if (!view) return null;
 
+    // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
+    const mode = composeMode;
+    const ratio = composeRatioValue();
+    const autoZoom = !!(ui.optZoom && ui.optZoom.checked);
+    const fit = autoZoom && mode !== 'custom' ? fitModelsToStage(app, state) : null;
+    let fitRestored = false;
+    const restoreFit = () => {
+      if (fit && !fitRestored) {
+        fitRestored = true;
+        fit();
+        forceRender(app);
+      }
+    };
+
     // 截图期间暂停保活泵，避免它持续渲染与截图争抢 GPU/主线程
     const ka = keepAlive;
     const resume = !!(ka && !ka.paused);
     if (resume) ka.paused = true;
     try {
+      if (fit) forceRender(app);
       forceRender(app);
 
       const out = document.createElement('canvas');
@@ -1019,9 +1104,7 @@
       const vh = view.height || app.renderer.height || 400;
       if (vw <= 0 || vh <= 0) return null;
 
-      const mode = composeMode;
-      const ratio = composeRatioValue();
-      const sil = ui.optZoom && ui.optZoom.checked ? measureHeadRect(view) : null;
+      const sil = autoZoom ? measureHeadRect(view) : null;
       const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio);
       if (draw) {
         ctx.save();
@@ -1030,10 +1113,12 @@
         ctx.restore();
       }
 
+      restoreFit();
       return await new Promise((resolve) => {
         out.toBlob((b) => resolve(b), 'image/png');
       });
     } finally {
+      restoreFit();
       if (resume && keepAlive === ka) ka.paused = false;
     }
   }
@@ -3749,7 +3834,7 @@
             <div class="compose-modes" id="composeModes">
               <button type="button" data-mode="avatar" title="头像：头宽约占画面 70%，截至胸口 / 肩线">头像</button>
               <button type="button" data-mode="half" class="on" title="半身像（默认）：头宽约占画面 54%，截至腰胯">半身像</button>
-              <button type="button" data-mode="full" title="全身像：完整保留人物，身高约占画面 97%">全身像</button>
+              <button type="button" data-mode="full" title="全身像：自动适配完整人物，身高约占画面 97%">全身像</button>
               <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
             </div>
             <label class="compose-range">
