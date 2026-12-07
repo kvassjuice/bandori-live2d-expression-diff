@@ -1021,10 +1021,12 @@
   const composeRatioTouched = { avatar: false, half: false, full: false, custom: false };
   // 最近一次轮廓测量（预览循环逐帧更新），用于计算拖动条默认的真实物理比例
   let lastSil = null;
+  // 各模型实测出的标准比例（可见身高占全身高 %）——按模型缓存，
+  // 只在数值变化 ≥1 个百分点时更新，避免呼吸动画导致读数抖动
+  const stdRatioCache = new WeakMap();
 
-  // 当前模式下标准取景所对应的可见身高占比（仅用于拖动条读数展示）。
-  // 取景本身在未拖动时始终走头宽/头高基准，不依赖该值，
-  // 因此切换模式/超采样分辨率变化不会造成尺寸漂移。
+  // 当前模式下标准取景所对应的可见身高占比（%）：由当前模型实测得出，
+  // 随模型（头身比、身高）自适应，不写死常量；同一模型切换模式再切回来数值一致。
   function stdRatioForMode(mode) {
     if (mode === 'full') return 100;
     if (mode === 'custom') return composeRatioByMode.custom;
@@ -1035,11 +1037,46 @@
       const headFrac = mode === 'avatar' ? AVATAR_HEAD_TARGET : HEAD_TARGET;
       const headHFrac = mode === 'avatar' ? AVATAR_HEAD_H_TARGET : HEAD_H_TARGET;
       const sW = (base * headFrac) / sil.headW;
-      const sStd = Math.sqrt(sW * ((base * headHFrac) / sil.headH));
+      const sStd = sil.headH > 0 ? Math.sqrt(sW * ((base * headHFrac) / sil.headH)) : sW;
       const v = (H / (sStd * sil.h)) * 100;
       if (Number.isFinite(v)) return clamp(Math.round(v), 6, 100);
     }
     return COMPOSE_RATIO_STD[mode] || 50;
+  }
+
+  // 更新当前模型的标准比例缓存（数值变化 ≥1 个百分点才写入，杜绝读数抖动）
+  function updateStdRatioCache(state, sil, vw, vh, W, H) {
+    if (!sil || !(sil.h > 0) || !(sil.headW > 0)) return;
+    const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
+    const key = models && models[0];
+    if (!key) return;
+    let rec = stdRatioCache.get(key);
+    if (!rec) {
+      rec = { avatar: null, half: null };
+      stdRatioCache.set(key, rec);
+    }
+    const base = Math.min(W, H);
+    const pairs = [
+      ['avatar', AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET],
+      ['half', HEAD_TARGET, HEAD_H_TARGET],
+    ];
+    for (const [mode, headFrac, headHFrac] of pairs) {
+      const sW = (base * headFrac) / sil.headW;
+      const sStd = sil.headH > 0 ? Math.sqrt(sW * ((base * headHFrac) / sil.headH)) : sW;
+      const v = Math.round(clamp((H / (sStd * sil.h)) * 100, 6, 100));
+      // 差异 ≥2 个百分点才更新：避免呼吸动画/发丝摆动造成读数抖动
+      if (rec[mode] == null || Math.abs(rec[mode] - v) >= 2) rec[mode] = v;
+    }
+  }
+
+  // 读取当前模型缓存的标准比例（切换模式再切回来数值一致）
+  function cachedStdRatio(mode) {
+    const st = previewPageState();
+    const models = st && st.handle && st.handle.getModels ? st.handle.getModels() : [];
+    const key = models && models[0];
+    const rec = key ? stdRatioCache.get(key) : null;
+    if (rec && rec[mode] != null) return rec[mode];
+    return stdRatioForMode(mode);
   }
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
@@ -1091,6 +1128,77 @@
     return { s, srcX, srcY: top, srcW, srcH: cropH };
   }
 
+  // ---- 站点「变换」与截取比例的配合 ----
+  // 站点变换面板（X/Y 偏移、缩放）与插件取景互不覆盖、互不打架：
+  //   · 适配（fit）始终执行 → 轮廓测量永远完整，全身像永远是全身、头顶永不缺失；
+  //   · 用户相对基线的缩放/位移，作为「取景层」叠加到裁剪结果上：
+  //     放大=画面更近，平移=画面挪动，头像/胸像/自定义同步生效；
+  //   · 全身像忽略缩放（该模式的约定就是完整人物），保证永远全身。
+  // 站点数值本身即绝对值（缩放默认 1、偏移默认 0），故直接使用：
+  // 缩放回到 1 = 回到标准取景；偏移回到 0 = 回到居中。
+  const tfState = { zoom: 1, offX: 0, offY: 0 };
+
+  // 读取站点变换面板当前数值（缩放默认 1、偏移默认 0）
+  function readSiteTransformValues() {
+    const out = { zoom: 1, offX: 0, offY: 0 };
+    try {
+      const pickNum = (title) => {
+        const sp = document.querySelector(`span[title="${title}"]`);
+        if (!sp) return null;
+        const group = sp.closest('div');
+        const inp =
+          (group && group.querySelector('input')) ||
+          (group && group.parentElement && group.parentElement.querySelector('input'));
+        if (!inp) return null;
+        const v = parseFloat(inp.value);
+        return Number.isFinite(v) ? v : null;
+      };
+      const z = pickNum('缩放');
+      const ox = pickNum('X 轴偏移');
+      const oy = pickNum('Y 轴偏移');
+      if (z !== null && z > 0) out.zoom = z;
+      if (ox !== null) out.offX = ox;
+      if (oy !== null) out.offY = oy;
+    } catch {
+      /* 忽略 */
+    }
+    return out;
+  }
+
+  // 读取站点变换（须在 fit 之前调用，避免被临时缩放污染）
+  function readTfState() {
+    const cur = readSiteTransformValues();
+    tfState.zoom = clamp(cur.zoom, 0.25, 4);
+    tfState.offX = cur.offX;
+    tfState.offY = cur.offY;
+    return tfState;
+  }
+
+  // 把站点变换叠加到取景结果：绕头部锚点缩放、按位移平移
+  function applyTfLayer(frame, sil, W, H, allowTf) {
+    if (!frame || !allowTf) return frame;
+    const z = clamp(tfState.zoom, 0.25, 4);
+    const ox = tfState.offX;
+    const oy = tfState.offY;
+    if (Math.abs(z - 1) < 0.005 && !ox && !oy) return frame;
+    const sw = Math.max(1, frame.sw);
+    const sh = Math.max(1, frame.sh);
+    const s = frame.dw / sw;
+    const s2 = s * z;
+    const ax = sil && sil.headCx != null ? sil.headCx : sw / 2;
+    const ay = sil && sil.top != null ? sil.top : sh * 0.1;
+    const px = frame.dx + s * ax;
+    const py = frame.dy + s * ay;
+    return {
+      ...frame,
+      dw: sw * s2,
+      dh: sh * s2,
+      // 头部锚点保持原位；站点位移（画布像素）换算到输出像素后叠加
+      dx: px - s2 * ax + ox * s,
+      dy: py - s2 * ay + oy * s,
+    };
+  }
+
   // 头像 / 半身：按真实头宽+头高取景（几何平均），头顶贴顶部留白，头部水平居中。
   // sil.headW 经颈部收缩检测（不含肩臂），sil.headH 为头顶→颈部；
   // 两者误差方向相反，几何平均后与参考图拟合缩放（头像 4.49 / 半身 4.18）对齐，
@@ -1106,20 +1214,20 @@
   }
 
   // 头像 / 半身 + 真实物理比例拖动条：ratio = 可见身高占全身高（头顶→脚底）的百分比。
-  // 拖动条位于默认位置（±0.5%）时严格返回标准取景（头宽+头高几何平均，参考图校准值）；
-  // 偏离默认时按物理比例反推缩放：可见身高 = ratio% × 全身高，头顶贴留白、头部水平居中。
+  // 标准取景（头宽+头高几何平均，参考图校准）本身也等价于某个可见身高占比 vStd；
+  // 因此「标准取景」与「拖动比例」是同一条曲线：未拖动时用 vStd（随模型自适应），
+  // 拖动后用用户值，两者切换不会跳变。
   function frameAdjustable(vw, vh, sil, W, H, headFrac, headHFrac, topFrac, ratio) {
     const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac);
     if (!std) return null;
-    if (ratio === null || ratio === undefined) return std;
-    const r = Number(ratio);
-    if (!Number.isFinite(r)) return std;
-    // 统一按「可见身高占全身高」的比例取景：与发型/头宽无关，
-    // 所有角色在同一模式下取到的部位一致（不会因发量差异而变松变紧）
-    const v = clamp(r / 100, 0.06, 1.2);
     if (!(sil.h > 0)) return std;
-    // 安全护栏：相对标准取景限制在 0.35×~2.5×，任何异常比例值都不会造成暴走放大
     const sStd = std.dw / vw;
+    // 标准取景对应的可见身高占比（%）：模型不同、比例不同，数值随模型自适应
+    const vStd = (H / (sStd * sil.h)) * 100;
+    const r = ratio === null || ratio === undefined ? vStd : Number(ratio);
+    if (!Number.isFinite(r)) return std;
+    const v = clamp(r / 100, 0.06, 1.2);
+    // 安全护栏：相对标准取景限制在 0.2×~4×，任何异常比例值都不会造成暴走放大
     const s = clamp(H / (sil.h * v), sStd * 0.2, sStd * 4);
     const dx = W / 2 - s * sil.headCx;
     const dy = H * topFrac - s * sil.top;
@@ -1148,35 +1256,42 @@
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
     }
-    // 头像 / 胸像：未手动拖动比例条时一律走头宽/头高基准（跨角色归一化，
+    // 头像 / 胸像：未手动拖动比例条时走头宽/头高基准（跨角色归一化，
     // 与参考图一致且切换模式不变）；手动拖过才按身高比例微调
     const rNum = ratio === null || ratio === undefined ? NaN : Number(ratio);
     const rUse = Number.isFinite(rNum) && rNum >= 0 ? rNum : null;
+    let frame = null;
+    let allowTf = true;
     if (!mode || mode === 'half') {
-      return frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, rUse);
-    }
-    if (mode === 'avatar') {
-      return frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, rUse);
-    }
-    // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
-    // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
-    if (mode === 'full') {
+      frame = frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, rUse);
+    } else if (mode === 'avatar') {
+      frame = frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, rUse);
+    } else if (mode === 'full') {
+      // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
+      // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
       const rFull = ratio === null || ratio === undefined ? 100 : Number(ratio);
-      if (!Number.isFinite(rFull) || rFull >= 100) return frameFull(vw, vh, sil, W, H);
+      if (!Number.isFinite(rFull) || rFull >= 100) {
+        frame = frameFull(vw, vh, sil, W, H);
+        allowTf = false; // 全身像始终完整人物，不随站点缩放/位移裁掉头脚
+      }
     }
-    // 自定义 100% 与全身像完全一致，避免两种模式在同一比例下出现位置/尺寸偏差
-    if (mode === 'custom' && Number(ratio) >= 100) {
-      return frameFull(vw, vh, sil, W, H);
+    if (!frame) {
+      // 自定义 100% 与全身像完全一致，避免两种模式在同一比例下出现位置/尺寸偏差
+      if (mode === 'custom' && Number(ratio) >= 100) {
+        frame = frameFull(vw, vh, sil, W, H);
+        allowTf = false;
+      } else {
+        const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
+        if (!layout) return null;
+        const s = layout.s;
+        const dw = layout.srcW * s;
+        const dh = layout.srcH * s;
+        // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
+        frame = { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx: (W - dw) / 2, dy: H * TOP_MARGIN, dw, dh };
+      }
     }
-    const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
-    if (!layout) return null;
-    const s = layout.s;
-    const dw = layout.srcW * s;
-    const dh = layout.srcH * s;
-    // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
-    const dx = (W - dw) / 2;
-    const dy = H * TOP_MARGIN;
-    return { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx, dy, dw, dh };
+    // 站点变换（缩放/偏移）作为取景层叠加：与比例滑块配合而非互相覆盖
+    return applyTfLayer(frame, sil, W, H, allowTf);
   }
 
   function composeRatioValue() {
@@ -1296,30 +1411,10 @@
   // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含 10% 安全边距），
   // 结束后立即恢复站点原状；返回恢复函数，失败时返回 null。
   //
-  // 站点「变换」面板（偏移/缩放/旋转）必须原样作用于预览、缩略图与成图：
-  // 监听站点面板上的 input 事件（插件自身的控件在 shadow DOM 内，事件会被重定向，
-  // 不会误判）。一旦用户手动调过变换，就不再整体重排模型，避免抵消用户的调整。
-  let userTfTouched = false;
+  // 站点「变换」面板（偏移/缩放/旋转）不与取景打架：
+  //   · 适配始终执行 → 轮廓测量永远完整，全身像永远是全身、头顶永不缺失；
+  //   · 用户相对基线的缩放/位移，作为「取景层」叠加到裁剪结果上（见 applyTfLayer）。
   let fitActive = 0;
-  try {
-    document.addEventListener(
-      'input',
-      (e) => {
-        const el = e.target;
-        if (!el || !el.tagName || String(el.tagName).toLowerCase() !== 'input') return;
-        let n = el.parentElement;
-        for (let i = 0; i < 4 && n; i++, n = n.parentElement) {
-          if (n.querySelector && n.querySelector('span[title]')) {
-            userTfTouched = true;
-            return;
-          }
-        }
-      },
-      true
-    );
-  } catch {
-    /* 忽略 */
-  }
 
   function fitModelsToStage(app, state) {
     const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
@@ -1348,8 +1443,6 @@
       saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
     }
     if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
-    // 用户用站点「变换」面板调过 → 尊重其视图，不再整体缩放/居中
-    if (fitActive === 0 && userTfTouched) return null;
     // 模型已完整位于画布内时无需调整，避免无意义的缩放闪烁
     if (minX >= 0 && minY >= 0 && maxX <= W && maxY <= H) return null;
     const bw = maxX - minX;
@@ -1425,14 +1518,14 @@
       });
     }
     if (ui.composeRatio) {
-      // 未手动拖动过的模式固定显示参考图标准比例（23%/31%/100%），
-      // 不再显示随测量结果漂移的值，避免"比例条数值乱跳"的错觉
+      // 未手动拖动过的模式：显示当前模型实测的标准比例（按模型自适应，
+      // 数值缓存稳定不抖动）；拖动过的模式显示用户自己的值
       const r =
         composeMode !== 'custom' && !composeRatioTouched[composeMode]
-          ? COMPOSE_RATIO_STD[composeMode]
+          ? cachedStdRatio(composeMode)
           : composeRatioByMode[composeMode] != null
             ? composeRatioByMode[composeMode]
-            : COMPOSE_RATIO_STD[composeMode];
+            : cachedStdRatio(composeMode);
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
       // 全身像同样允许拖动比例（往下拖按身高比例截取，100% 即完整人物）
       ui.composeRatio.disabled = !zoomOn;
@@ -1652,7 +1745,8 @@
     // 保证拖动变换面板时预览与成图同步刷新
     if (keepAlive && keepAlive.tickerStopped) forceRender(app);
     // 固定构图：先把模型整体放入舞台，避免站点当前缩放/偏移导致肢体被画布裁掉
-    // （自定义模式同样需要，否则轮廓测量被裁、截取结果不完整）
+    // （先读取站点变换量：适配会临时改模型缩放，之后再读会被污染）
+    readTfState(state);
     const fit = fitModelsToStage(app, state);
     try {
       // WebGL 画布 preserveDrawingBuffer=false 时，本帧合成后缓冲即失效；
@@ -1660,6 +1754,7 @@
       forceRender(app);
       let sil = measureHeadRect(view);
       lastSil = sil;
+      updateStdRatioCache(state, sil, view.width || 400, view.height || 400, W, H);
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
@@ -1671,9 +1766,16 @@
       if (vw !== vw0 || vh !== vh0) {
         sil = measureHeadRect(view);
         lastSil = sil;
+        updateStdRatioCache(state, sil, vw, vh, W, H);
       }
       const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
+      // 标准比例按模型自适应：数值变化时同步刷新读数（不打断用户拖动）
+      if (composeMode !== 'custom' && !composeRatioTouched[composeMode]) {
+        const cur = cachedStdRatio(composeMode);
+        if (ui.composeRatio && document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(cur);
+        if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(cur)}%`;
+      }
     } finally {
       if (fit) {
         fit();
@@ -1692,6 +1794,9 @@
     const mode = composeMode;
     const ratio = composeRatioValue();
     const autoZoom = !!(ui.optZoom && ui.optZoom.checked);
+    // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
+    // （先读取站点变换量：适配会临时改模型缩放，之后再读会被污染）
+    readTfState(state);
     const fit = autoZoom ? fitModelsToStage(app, state) : null;
     let fitRestored = false;
     const restoreFit = () => {
