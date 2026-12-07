@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.25.0
+// @version      3.26.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1364,12 +1364,14 @@
     return tfState;
   }
 
-  // 把站点变换叠加到取景结果：绕头部锚点缩放、按位移平移
+  // 把站点变换叠加到取景结果：绕头部锚点缩放。
+  // 站点 X/Y 位移已经包含在源画面里（模型已经被移动），取景层不再重复叠加，
+  // 否则会把人物二次推出画面，出现只剩头部/身体消失的问题。
   function applyTfLayer(frame, sil, W, H, allowTf, tf = tfState) {
     if (!frame || !allowTf) return frame;
-    const z = clamp(tf.zoom, 0.25, 4);
-    const ox = tf.offX;
-    const oy = tf.offY;
+    const z = clamp(tf.zoom, 0.5, 2);
+    const ox = 0;
+    const oy = 0;
     if (Math.abs(z - 1) < 0.005 && !ox && !oy) return frame;
     const sw = Math.max(1, frame.sw);
     const sh = Math.max(1, frame.sh);
