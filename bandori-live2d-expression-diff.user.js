@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.2
+// @version      3.16.3
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
-// @homepageURL  https://greasyfork.org/zh-CN/scripts/609232
-// @supportURL   https://greasyfork.org/zh-CN/scripts/609232/feedback
-// @updateURL    https://update.greasyfork.org/scripts/609232/BanG%20Dream%21%20Live2D%20%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D.meta.js
-// @downloadURL  https://update.greasyfork.org/scripts/609232/BanG%20Dream%21%20Live2D%20%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D.user.js
+// @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
+// @supportURL   https://github.com/kvassjuice/bandori-live2d-expression-diff/issues
+// @updateURL    https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
+// @downloadURL  https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
 // @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
 // @grant        none
 // @run-at       document-idle
@@ -636,24 +636,16 @@
     let maxY = -1;
     const rowL = new Int16Array(sw).fill(sw);
     const rowR = new Int16Array(sw).fill(-1);
-    // 阈值 8 覆盖发顶半透明像素，但外接框只统计整行 ≥2 个有效像素的行，
-    // 避免画布边缘单像素抗锯齿噪点撑宽轮廓（圣诞装展臂 band 实测 0.996 异常）
-    const rowCnt = new Int16Array(sw);
     for (let y = 0; y < sw; y++) {
       for (let x = 0; x < sw; x++) {
-        if (d[(y * sw + x) * 4 + 3] > 8) {
-          rowCnt[y]++;
+        if (d[(y * sw + x) * 4 + 3] > 16) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
           if (x < rowL[y]) rowL[y] = x;
           if (x > rowR[y]) rowR[y] = x;
         }
-      }
-    }
-    for (let y = 0; y < sw; y++) {
-      if (rowCnt[y] >= 2) {
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-        if (rowL[y] < minX) minX = rowL[y];
-        if (rowR[y] > maxX) maxX = rowR[y];
       }
     }
     if (maxX < 0) return null;
@@ -847,11 +839,11 @@
         }
         if (hTop < 0) return null;
         if (hTop > minY) {
-          // 发丝高光/渐层发梢/高发髻可能略偏离主发色：用放宽阈值向上补检，
-          // 补检上限放宽到 5% 身高，覆盖蓬松发型与高髻的发顶延伸；
-          // 宁可锚点偏高（装饰顶超出画面属正常）也不允许真实发顶被裁切
+          // 发丝高光/渐层发顶可能偏离主发色（亮部皇冠常比主发色浅很多）：
+          // 用放宽阈值向上补检并放宽到 12% 身高，确保整片头发完整入框；
+          // 帽子/发饰与发色差异远超该阈值，不会被误当作发顶
           const loose2 = 120 * 120;
-          const extFloor = Math.max(minY, hTop - Math.max(3, Math.round(bh * 0.05)));
+          const extFloor = Math.max(minY, hTop - Math.max(3, Math.round(bh * 0.12)));
           for (let y = hTop - 1; y >= extFloor; y--) {
             const base = y * sw;
             let cnt = 0;
@@ -970,10 +962,6 @@
       // 水平锚点=人物本体中轴（脸部中心）：歪戴的南瓜帽等会把发色跨度中点
       // 带偏，导致人物整体偏离中轴线；装饰可超出画面左右缘，本体不许偏
       if (faceCx >= 0) headCx = faceCx;
-      // 头顶硬校验：真实发顶不可能低于脸部上缘（刘海盖在额头之上）。
-      // 幼年体型等「发梢垂胸占比大」的模型会把胸侧发梢误判为发顶，
-      // 导致取景锚到颈部、截图跑去截身子——此时回退全轮廓顶（偏高安全）
-      if (skN >= 30 && fTop >= 0 && topRow > fTop) topRow = minY;
     }
     // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
     // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
@@ -990,8 +978,6 @@
       headW: Math.max(1, headW) * kx,
       headH,
       headCx: headCx * kx,
-      // 由调用方按 fitClipState 赋值：仅当用户手动变换导致源图越界裁切时为 true
-      clipped: false,
       // 逐行轮廓采样：供头像肩线与按比例截取时计算取景宽度
       sample: {
         sw,
@@ -1008,25 +994,26 @@
   }
 
   // 固定构图按参考图取景比例严格执行。取景锚定「真实头宽」——
-  // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），与参考图像素拟合结果一致。
-  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线（参考图二）；
-  // 半身：头宽约占画面 49%，头顶留白 0.5%，截至腰胯（参考图三）；
+  // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），
+  // 与参考图像素拟合结果一致（头像 s=4.49、半身 s=4.18 均可复现）。
+  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线；
+  // 半身：头宽约占画面 53.6%，头顶留白 0.5%，截至腰胯；
   // 全身：头顶到脚底约占画面高度 97%，身体水平居中。
   // 自定义仍按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.005;
   const HALF_TOP_MARGIN = 0.005;
-  const HEAD_TARGET = 0.49;
+  const HEAD_TARGET = 0.536;
   const AVATAR_HEAD_TARGET = 0.695;
   // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
-  const HEAD_H_TARGET = 0.55;
+  const HEAD_H_TARGET = 0.484;
   const AVATAR_HEAD_H_TARGET = 0.673;
   const FULL_FILL = 0.97;
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   // 各模式的截取比例（真实物理比例 = 可见身高占「头顶→脚底」全身高的百分比）。
-  // 头像/半身默认值由参考图像素拟合得出（21% / 27%），可在拖动条上自由调整；
+  // 头像/半身默认值由参考图像素拟合得出（23% / 31%），可在拖动条上自由调整；
   // 拖动条在默认位置时严格等于标准取景（头宽+头高几何平均校准结果）。
-  const COMPOSE_RATIO_STD = { avatar: 21, half: 27, full: 100, custom: 50 };
-  const composeRatioByMode = { avatar: 21, half: 27, full: 100, custom: 50 };
+  const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
+  const composeRatioByMode = { avatar: 23, half: 31, full: 100, custom: 50 };
   // 最近一次轮廓测量（预览循环逐帧更新），用于计算拖动条默认的真实物理比例
   let lastSil = null;
 
@@ -1037,8 +1024,6 @@
     if (mode === 'custom') return composeRatioByMode.custom;
     const sil = lastSil;
     const { w: W, h: H } = getOutputSize();
-    // 源图被站点视图裁切（如用户放大）时全身高不可测，物理比例不可用，回退拟合常数
-    if (sil && sil.clipped) return COMPOSE_RATIO_STD[mode] || 50;
     if (sil && sil.headW > 0 && sil.headH > 0 && sil.h > 0) {
       const base = Math.min(W, H);
       const headFrac = mode === 'avatar' ? AVATAR_HEAD_TARGET : HEAD_TARGET;
@@ -1120,9 +1105,6 @@
   function frameAdjustable(vw, vh, sil, W, H, headFrac, headHFrac, topFrac, ratio) {
     const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac);
     if (!std) return null;
-    // 源图被裁切（用户放大等）：全身高不可测，物理比例路径会算出错误缩放，
-    // 一律回退头部锚定的标准取景（用户变换仍通过源像素反映：翻转/旋转/细节分辨率）
-    if (sil.clipped) return std;
     if (ratio === null || ratio === undefined) return std;
     const r = Number(ratio);
     if (!Number.isFinite(r)) return std;
@@ -1296,31 +1278,6 @@
   // 站点视图可能被放大或偏移，固定构图直接截取会裁到肢体。
   // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含 10% 安全边距），
   // 结束后立即恢复站点原状；返回恢复函数，失败时返回 null。
-  // 站点「变换」面板配合：记录插件首次见到模型时的变换基线。
-  // 用户手动改过位置/缩放/旋转/翻转后，fitModelsToStage 不再整体重置模型
-  // （否则用户调整会被抵消），只做必要平移保住头顶完整；未手动变换时
-  // 仍按原逻辑整体缩放居中，防止站点默认放大裁掉肢体。
-  const tfBaseMap = new WeakMap();
-  function userTransformed(m) {
-    let b = tfBaseMap.get(m);
-    if (!b) {
-      try {
-        tfBaseMap.set(m, { sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y, r: m.rotation || 0 });
-      } catch {
-        /* 忽略 */
-      }
-      return false;
-    }
-    const e = 1e-4;
-    return Math.abs(m.scale.x - b.sx) > e || Math.abs(m.scale.y - b.sy) > e ||
-      Math.abs(m.x - b.x) > e || Math.abs(m.y - b.y) > e ||
-      Math.abs((m.rotation || 0) - b.r) > e;
-  }
-
-  // 源图裁切标记：用户手动放大导致轮廓超出站点画布（fit 只平移不缩放）时为 true，
-  // 此时全身高不可测，物理比例不可用，取景回退头部锚定标准
-  let fitClipState = false;
-
   function fitModelsToStage(app, state) {
     const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
     const list = (models || []).filter((m) => m && m.scale && m.position && typeof m.getBounds === 'function');
@@ -1345,52 +1302,13 @@
       minY = Math.min(minY, b.y);
       maxX = Math.max(maxX, b.x + b.width);
       maxY = Math.max(maxY, b.y + b.height);
-      saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y, tf: userTransformed(m) });
+      saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
     }
-    if (!saved.length || !(maxX > minX) || !(maxY > minY)) { fitClipState = false; return null; }
-    // 模型已完整位于画布内、且头顶上方仍留 ≥3% 画布高冗余时无需调整；
-    // 头顶贴近画布上缘（<3%）说明发顶可能已被站点画布裁掉或贴边，
-    // 必须继续走整体缩放/居中把头顶拉回画布内（仅收紧顶部方向，其余边不变）
-    if (minX >= 0 && minY >= H * 0.03 && maxX <= W && maxY <= H) { fitClipState = false; return null; }
+    if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
+    // 模型已完整位于画布内时无需调整，避免无意义的缩放闪烁
+    if (minX >= 0 && minY >= 0 && maxX <= W && maxY <= H) return null;
     const bw = maxX - minX;
     const bh = maxY - minY;
-    // 与「整体缩放居中」的旧保护区分三种情况：
-    // ① 模型不大于画布：只平移拉回，绝不缩放（保留站点/用户的缩放、旋转、翻转）；
-    // ② 用户手动变换过（站点「变换」面板）且非全身取景：即使超出画布也只平移，
-    //    头顶优先保完整，底部按用户放大意图自然裁切——用户的缩放/位移/翻转
-    //    在预览与截图中保持生效（物理比例自动回退头部锚定）；
-    // ③ 未手动变换、或全身/自定义100%（要求完整身体）：沿用整体缩放居中，
-    //    防止站点默认视图或用户放大裁掉肢体。
-    const needFullBody = composeMode === 'full' || (composeMode === 'custom' && Number(composeRatioValue()) >= 100);
-    const userTf = saved.some((s) => s.tf) && !needFullBody;
-    fitClipState = userTf && (minX < 0 || minY < 0 || maxX > W || maxY > H);
-    if (bw <= W && bh <= H || userTf) {
-      const topMin = H * 0.03;
-      let dx = 0;
-      let dy = 0;
-      if (minY < topMin) dy = topMin - minY;
-      else if (maxY > H && !userTf) dy = H - maxY;
-      if (bw > W) dx = W / 2 - (minX + maxX) / 2;
-      else if (minX < 0) dx = -minX;
-      else if (maxX > W) dx = W - maxX;
-      if (!dx && !dy) return null;
-      for (const s of saved) {
-        try {
-          s.m.position.set(s.x + dx, s.y + dy);
-        } catch {
-          /* 忽略单个模型异常 */
-        }
-      }
-      return () => {
-        for (const s of saved) {
-          try {
-            s.m.position.set(s.x, s.y);
-          } catch {
-            /* 忽略 */
-          }
-        }
-      };
-    }
     const k = Math.min((W * 0.9) / bw, (H * 0.9) / bh);
     if (!(k > 0) || !Number.isFinite(k)) return null;
     const cx = (minX + maxX) / 2;
@@ -1659,7 +1577,6 @@
       // 预览 rAF 可能早于站点 ticker 渲染，测量/取景前强制渲染（含 fit 后的舞台）保证读到有效帧
       forceRender(app);
       let sil = measureHeadRect(view);
-      if (sil) sil.clipped = fitClipState;
       lastSil = sil;
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
@@ -1670,7 +1587,6 @@
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
         sil = measureHeadRect(view);
-        if (sil) sil.clipped = fitClipState;
         lastSil = sil;
       }
       const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
@@ -1731,7 +1647,6 @@
       let vw = vw0;
       let vh = vh0;
       let sil = autoZoom ? measureHeadRect(view) : null;
-      if (sil) sil.clipped = fitClipState;
       const renderer = app.renderer;
       let restoreSS = null;
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
@@ -1768,7 +1683,7 @@
                   forceRender(app);
                   vw = view.width || vw0;
                   vh = view.height || vh0;
-                  if (autoZoom) { sil = measureHeadRect(view); if (sil) sil.clipped = fitClipState; }
+                  if (autoZoom) sil = measureHeadRect(view);
                 }
               }
             }
@@ -5749,13 +5664,6 @@
       return;
     }
     // 模型已就绪：清掉加载期间误报的「未检测到模型」失败提示 / 预览错误
-    // 尽早记录站点变换基线（用户手动调整之前），供 fitModelsToStage 区分默认视图与用户变换
-    try {
-      const tms = state.handle && state.handle.getModels ? state.handle.getModels() : [];
-      for (const m of tms) if (m && m.scale && m.position) userTransformed(m);
-    } catch {
-      /* 忽略 */
-    }
     if (failureState && /未检测到.*模型|未加载.*模型/.test(failureState.message)) clearFailure();
     if (!previewAutoRetry && ui.previewLayer && ui.previewLayer.classList.contains('open') && /未检测到模型|模型已加载/.test(ui.preview.textContent)) {
       previewAutoRetry = true;
