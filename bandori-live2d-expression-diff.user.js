@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.5
+// @version      3.16.6
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1017,11 +1017,14 @@
   // 拖动条在默认位置时严格等于标准取景（头宽+头高几何平均校准结果）。
   const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
   const composeRatioByMode = { avatar: 23, half: 31, full: 100, custom: 50 };
+  // 用户是否手动拖过该模式的比值：拖过就保留，避免切走再切回被重置
+  const composeRatioTouched = { avatar: false, half: false, full: false, custom: false };
   // 最近一次轮廓测量（预览循环逐帧更新），用于计算拖动条默认的真实物理比例
   let lastSil = null;
 
-  // 当前模式下的标准截取比例（真实物理 %）：头像/半身按最近轮廓测量反推标准取景
-  // 对应的可见身高占比；无测量结果时回退到参考图拟合常数
+  // 当前模式下标准取景所对应的可见身高占比（仅用于拖动条读数展示）。
+  // 取景本身在未拖动时始终走头宽/头高基准，不依赖该值，
+  // 因此切换模式/超采样分辨率变化不会造成尺寸漂移。
   function stdRatioForMode(mode) {
     if (mode === 'full') return 100;
     if (mode === 'custom') return composeRatioByMode.custom;
@@ -1111,11 +1114,10 @@
     if (ratio === null || ratio === undefined) return std;
     const r = Number(ratio);
     if (!Number.isFinite(r)) return std;
-    const sStd = std.dw / vw;
-    if (!(sStd > 0) || !(sil.h > 0)) return std;
-    const vStd = H / (sStd * sil.h);
+    // 统一按「可见身高占全身高」的比例取景：与发型/头宽无关，
+    // 所有角色在同一模式下取到的部位一致（不会因发量差异而变松变紧）
     const v = clamp(r / 100, 0.06, 1.2);
-    if (Math.abs(v - vStd) <= 0.005) return std;
+    if (!(sil.h > 0)) return std;
     const s = clamp(H / (sil.h * v), 0.02, 32);
     const dx = W / 2 - s * sil.headCx;
     const dy = H * topFrac - s * sil.top;
@@ -1144,13 +1146,15 @@
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
     }
-    // 半身像（默认，参考图二）：头宽约占画面 53.6%（头高 48.4%），截到腰胯
+    // 头像 / 胸像：未手动拖动比例条时一律走头宽/头高基准（跨角色归一化，
+    // 与参考图一致且切换模式不变）；手动拖过才按身高比例微调
+    const rNum = ratio === null || ratio === undefined ? NaN : Number(ratio);
+    const rUse = Number.isFinite(rNum) && rNum >= 0 ? rNum : null;
     if (!mode || mode === 'half') {
-      return frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, ratio);
+      return frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, rUse);
     }
-    // 头像（参考图一）：头宽约占画面 69.5%（头高 67.3%），截至胸口
     if (mode === 'avatar') {
-      return frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, ratio);
+      return frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, rUse);
     }
     // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
     // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
@@ -1174,10 +1178,17 @@
   }
 
   function composeRatioValue() {
-    // 四种模式共用「真实物理比例」拖动条（全身像 100% = 完整人物，往下拖按比例截取）
     const v = parseFloat(ui.composeRatio && ui.composeRatio.value);
-    if (Number.isFinite(v)) return clamp(v, 0, 100);
-    return composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode] || 50;
+    const val = Number.isFinite(v)
+      ? clamp(v, 0, 100)
+      : composeRatioByMode[composeMode] != null
+        ? composeRatioByMode[composeMode]
+        : COMPOSE_RATIO_STD[composeMode] || 50;
+    // 自定义模式始终按比例截取；其余模式未手动拖动时返回 null → 走标准取景，
+    // 保证切换模式/换装/分辨率变化后取景完全一致
+    if (composeMode === 'custom') return val;
+    if (!composeRatioTouched[composeMode]) return null;
+    return val;
   }
 
   function mirrorSettings() {
@@ -4493,7 +4504,7 @@
             <div class="compose-modes" id="composeModes">
               <button type="button" data-mode="avatar" title="头宽约 66%、截到胸口；比例条按真实身高微调">头像</button>
               <button type="button" data-mode="half" class="on" title="默认：头宽约 52%、截到胸部；比例条按真实身高微调">胸像</button>
-              <button type="button" data-mode="full" title="完整人物，身高约占 97%；比例条往下拖动可裁剪">半身像</button>
+              <button type="button" data-mode="full" title="完整人物，身高约占 97%；比例条往下拖动可裁剪">全身像</button>
               <button type="button" data-mode="custom" title="按头顶→脚底比例截取">自定义</button>
             </div>
             <label class="compose-range" title="可见身高占全身高（头顶→脚底）的百分比；默认位置即标准取景">
@@ -4840,8 +4851,10 @@
       b.addEventListener('click', () => {
         if (!ui.optZoom.checked) return;
         composeMode = b.getAttribute('data-mode') || 'half';
-        // 切换模式时拖动条吸附到该模式的标准真实物理比例（自定义保留用户值）
-        if (composeMode !== 'custom') composeRatioByMode[composeMode] = stdRatioForMode(composeMode);
+        // 切换模式：没手动拖过的模式吸附到参考图标准比例；拖过的保留用户值
+        if (composeMode !== 'custom' && !composeRatioTouched[composeMode]) {
+          composeRatioByMode[composeMode] = stdRatioForMode(composeMode);
+        }
         syncComposeUI();
         savePrefs();
         scheduleComposePreview();
@@ -4851,6 +4864,7 @@
       if (ui.composeRatio.disabled) return;
       const v = clamp(parseFloat(ui.composeRatio.value) || 0, 0, 100);
       composeRatioByMode[composeMode] = v;
+      composeRatioTouched[composeMode] = true;
       // 拖动过程中即时刷新读数（syncComposeUI 在滑块聚焦时不回写，避免打断拖动）
       if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(v)}%`;
       // 实时预览循环逐帧读取当前值，拖动过程零延迟同步
