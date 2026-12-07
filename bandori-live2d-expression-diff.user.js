@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.23.0
+// @version      3.24.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -530,6 +530,25 @@
       Array.from(document.querySelectorAll('canvas')).find((c) => c.width === 400 && c.height === 400) ||
       null
     );
+  }
+
+  // 站点预览画布若不是正方形（被容器 CSS 拉伸），强制恢复正方形显示。
+  // 原网页已修正（宽高差 ≤2px）时不做任何处理。
+  function ensureSquareViewer() {
+    const cv = findViewerCanvas();
+    if (!cv) return;
+    const r = cv.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) return;
+    if (Math.abs(r.width - r.height) <= 2) return;
+    const size = Math.floor(Math.min(r.width, r.height));
+    if (size < 40) return;
+    cv.style.width = `${size}px`;
+    cv.style.height = `${size}px`;
+    cv.style.maxWidth = '100%';
+    cv.style.maxHeight = '100%';
+    cv.style.aspectRatio = '1 / 1';
+    cv.style.margin = '0 auto';
+    cv.style.display = 'block';
   }
 
   // 从 canvas 出发找到查看器命令式句柄（internalPlayMotion / waitUntilStable / ...）
@@ -1289,11 +1308,11 @@
   }
 
   // 把站点变换叠加到取景结果：绕头部锚点缩放、按位移平移
-  function applyTfLayer(frame, sil, W, H, allowTf) {
+  function applyTfLayer(frame, sil, W, H, allowTf, tf = tfState) {
     if (!frame || !allowTf) return frame;
-    const z = clamp(tfState.zoom, 0.25, 4);
-    const ox = tfState.offX;
-    const oy = tfState.offY;
+    const z = clamp(tf.zoom, 0.25, 4);
+    const ox = tf.offX;
+    const oy = tf.offY;
     if (Math.abs(z - 1) < 0.005 && !ox && !oy) return frame;
     const sw = Math.max(1, frame.sw);
     const sh = Math.max(1, frame.sh);
@@ -1318,7 +1337,7 @@
 
   // 统一生成一帧的绘制参数：所有模式共用同一套按身高比例截取算法。
   // ratio = 可见身高占发顶→脚底全身高的百分比；full 默认 100%，custom 用滑条值。
-  function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio) {
+  function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf) {
     if (!view || vw <= 0 || vh <= 0) return null;
     if (!ui.optZoom || !ui.optZoom.checked) {
       const fit = Math.min(W / vw, H / vh);
@@ -1335,7 +1354,7 @@
     const dh = layout.srcH * s;
     const frame = { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx: (W - dw) / 2, dy: H * TOP_MARGIN, dw, dh };
     // 100% 全身像不叠加站点缩放/位移，保证人物永远完整
-    return applyTfLayer(frame, sil, W, H, r < 100);
+    return applyTfLayer(frame, sil, W, H, r < 100, tf);
   }
 
   function mirrorSettings() {
@@ -1402,7 +1421,7 @@
   }
 
   // 统一渲染管线：预览与最终导出共用同一套背景、镜像、取景与缩放逻辑
-  function renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, bgValue) {
+  function renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, bgValue, tf) {
     if (!ctx || !view || !(W > 0) || !(H > 0)) return null;
     ctx.clearRect(0, 0, W, H);
     try {
@@ -1410,7 +1429,7 @@
     } catch {
       /* 忽略 */
     }
-    const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio);
+    const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf);
     if (!draw) return null;
     ctx.save();
     applyMirror(ctx, W, H);
@@ -1568,6 +1587,12 @@
   let pvSmoothSil = null;
   let pvSmoothRatio = null;
   let pvSmoothAt = 0;
+  // 站点变换（XY/缩放）在预览侧再做一层平滑，避免输入框步进导致画面跳动
+  let pvTf = { zoom: 1, offX: 0, offY: 0 };
+  let pvTfInit = false;
+  // 比例拖动期间跳过高开销的测量/超采样切换，拖动结束后再统一恢复清晰度
+  let ratioInputAt = 0;
+  let lastMeasureAt = 0;
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
   let captureInFlight = 0;
   let ssInFlight = 0; // 超采样互斥：并发截图时只允许一个 bump，避免恢复值被嵌套污染
@@ -1782,14 +1807,23 @@
       // WebGL 画布 preserveDrawingBuffer=false 时，本帧合成后缓冲即失效；
       // 预览 rAF 可能早于站点 ticker 渲染，测量/取景前强制渲染（含 fit 后的舞台）保证读到有效帧
       forceRender(app);
-      let sil = measureHeadRect(view);
+      // 比例拖动期间：复用最近测量、跳过高开销的超采样切换，保证拖动丝滑
+      const nowPv = performance.now();
+      const ratioActive = nowPv - ratioInputAt < 180;
+      let sil;
+      if (ratioActive && lastSil && nowPv - lastMeasureAt < 120) {
+        sil = lastSil;
+      } else {
+        sil = measureHeadRect(view);
+        lastMeasureAt = nowPv;
+      }
       lastSil = sil;
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
       const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, currentRatioFor(sil));
       // 传入"等效目标像素宽"=画布宽×局部放大率，自定义模式截取范围小也能正确提升分辨率
-      previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
+      if (!ratioActive) previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
@@ -1829,8 +1863,21 @@
         };
         pvSmoothRatio = lerp(pvSmoothRatio == null ? targetRatio : pvSmoothRatio, targetRatio);
       }
+      // 站点 XY/缩放变换同样平滑一层，输入框步进时预览不跳
+      const tfTarget = { zoom: tfState.zoom, offX: tfState.offX, offY: tfState.offY };
+      if (modelChanged || !pvTfInit) {
+        pvTf = { ...tfTarget };
+        pvTfInit = true;
+      } else {
+        const kTf = 1 - Math.exp(-dtMs / 90);
+        pvTf = {
+          zoom: pvTf.zoom + (tfTarget.zoom - pvTf.zoom) * kTf,
+          offX: pvTf.offX + (tfTarget.offX - pvTf.offX) * kTf,
+          offY: pvTf.offY + (tfTarget.offY - pvTf.offY) * kTf,
+        };
+      }
       const drawSil = pvSmoothSil || sil;
-      const draw = renderFrameTo(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor);
+      const draw = renderFrameTo(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor, pvTf);
       if (!draw) return centerText('无法测量构图');
       // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
       if (composeMode !== 'custom' && !ratioUserSet) {
@@ -5038,6 +5085,7 @@
       const v = clamp(parseFloat(ui.composeRatio.value) || 0, 0, 100);
       composeRatioState = v;
       ratioUserSet = true;
+      ratioInputAt = performance.now();
       // 拖动过程中即时刷新读数（syncComposeUI 在滑块聚焦时不回写，避免打断拖动）
       if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(v)}%`;
       // 实时预览循环逐帧读取当前值，拖动过程零延迟同步
@@ -5991,6 +6039,11 @@
     // 降低轮询频率，并在浏览器空闲时再扫描，避免页面打开时与站点渲染抢主线程
     const tickRefresh = () => {
       if (document.hidden) return;
+      try {
+        ensureSquareViewer();
+      } catch {
+        /* 忽略 */
+      }
       try {
         if (typeof window.requestIdleCallback === 'function') {
           window.requestIdleCallback(() => refreshStatus(), { timeout: 1500 });
