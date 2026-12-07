@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.15.0
-// @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、按范围下载、ZIP 打包、失败自动重试；头像/半身/全身/自定义构图（真实物理比例裁剪条可微调；裁剪顶部严格以真实发顶为基准，帽子/头饰/头盔顶不作为参考且发顶永远完整保留），构图预览实时高清、导出超采样清晰不发糊，支持镜像与自定义尺寸，后台标签页持续生成。
+// @version      3.16.0
+// @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、ZIP 打包、失败重试；头像/半身/全身/自定义构图，裁剪顶部严格以真实发顶为基准（装饰可超出、发顶完整保留），预览与导出均超采样高清。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -702,6 +702,8 @@
     // 头宽按修正后颈线区间双向校正（偏差 >8% 才替换），无装饰角色结果与旧版一致。
     let topRow = minY;
     let outNeck = neckRow;
+    let faceCx = -1;
+    let faceNeckCap = -1;
     {
       const zoneEnd = Math.min(maxY, minY + Math.round(bh * 0.4));
       // 肤色判定（Live2D 皮肤普遍为高明度暖色）：主色统计须排除肤色，
@@ -743,6 +745,13 @@
         sY1 = Math.min(maxY, fBot + Math.round(fh * 0.05));
         sX0 = Math.max(0, fL - fw);
         sX1 = Math.min(sw - 1, fR + fw);
+        if (fh >= 12) {
+          // 脸部中心=人物本体中轴：歪戴帽/同色头饰会把发色跨度中点带偏，
+          // 导致人物整体偏离中轴线（万圣节南瓜帽实测偏移），故以肤色盒中心为准
+          faceCx = (fL + fR) / 2;
+          // 脸盒高度合理（≤25% 身高）时才给出颈线封顶，防止胸口皮肤劫持脸盒
+          if (fh <= Math.round(bh * 0.25)) faceNeckCap = fBot + Math.round(bh * 0.04);
+        }
       }
       // 候选色聚类：发色有渐层会碎成多个色桶，需按色距合并；
       // 单一主色不可靠（实测：草帽色票数赢过香澄发色、圣诞白绒边赢过发色），
@@ -883,7 +892,11 @@
             }
           }
         }
-        const bandEnd = neck2 >= 0 ? neck2 : headEnd;
+        // 头宽扫描区间以脸部下缘+4%身高封顶：长发垂胸时颈线判得过深或找不到，
+        // 无封顶会把胸侧发梢展开宽度算进头宽（缩放偏小、头偏小）
+        const bandEnd = neck2 >= 0
+          ? Math.min(neck2, faceNeckCap >= 0 ? faceNeckCap : neck2)
+          : (faceNeckCap >= 0 ? Math.min(faceNeckCap, zoneEnd) : headEnd);
         let hW = 0;
         let hCx = (minX + maxX) / 2;
         let hWRow = hTop;
@@ -939,13 +952,15 @@
         // 发色检测不可信时回退全轮廓顶（锚点偏高，发顶必然完整在框内）
         if (res.hTop > minY) topRow = res.hTop;
         if (best.shapeOk && res.neck2 > res.hTop) outNeck = res.neck2;
+        // 形状不可信（长发垂胸使颈线过深/找不到）但脸盒可靠：颈线以脸带下缘封顶回退
+        if (!best.shapeOk && faceNeckCap >= 0) outNeck = res.neck2 >= 0 ? Math.min(res.neck2, faceNeckCap) : faceNeckCap;
         // 头宽双向校正：发色跨度基于修正后的颈线区间，比全轮廓估计更准
         // （头盔/发冠会让旧颈线误判提前，导致全轮廓头宽反而偏小）
-        if (best.shapeOk && Math.abs(res.hW - headW) > headW * 0.08) {
-          headW = res.hW;
-          headCx = res.hCx;
-        }
+        if ((best.shapeOk || faceNeckCap >= 0) && Math.abs(res.hW - headW) > headW * 0.08) headW = res.hW;
       }
+      // 水平锚点=人物本体中轴（脸部中心）：歪戴的南瓜帽等会把发色跨度中点
+      // 带偏，导致人物整体偏离中轴线；装饰可超出画面左右缘，本体不许偏
+      if (faceCx >= 0) headCx = faceCx;
     }
     // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
     // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
@@ -1375,6 +1390,72 @@
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
   let captureInFlight = 0;
   let ssInFlight = 0; // 超采样互斥：并发截图时只允许一个 bump，避免恢复值被嵌套污染
+  // 预览超采样：取景放大时临时提升站点 WebGL 渲染分辨率并保持（预览期间画面同样变清晰），
+  // 预览停止/切回全身等无放大场景立即恢复；与导出截图的 bump 通过 ssInFlight 互斥
+  let pvSS = null; // { renderer, origRes, lw, lh, origW }
+  let pvSSCooldownUntil = 0; // 失配恢复后冷却，避开站点换装/加载期反复重置画布的窗口
+  function pvSSRestore() {
+    if (!pvSS) return;
+    const { renderer, origRes, lw, lh } = pvSS;
+    pvSS = null;
+    try {
+      renderer.resolution = origRes;
+      renderer.resize(lw, lh);
+    } catch {
+      /* 忽略 */
+    }
+  }
+  // dwPx: 取景目标像素宽（compose 输出宽）。放大倍率必须相对"原始逻辑分辨率"计算，
+  // 否则 bump 生效后基于放大画布的倍率≈1 会立即触发恢复，形成 bump/restore 振荡
+  function previewSSApply(app, view, dwPx) {
+    try {
+      const renderer = app && app.renderer;
+      if (!renderer || typeof renderer.resolution !== 'number' || typeof renderer.resize !== 'function') return;
+      if (ssInFlight > 0) return; // 导出截图正在 bump/恢复，避免交叉
+      const scr = app.screen || renderer.screen || null;
+      if (pvSS && pvSS.renderer === renderer) {
+        const expectW = Math.round(pvSS.lw * renderer.resolution);
+        if (Math.abs((view.width || 0) - expectW) > 8) {
+          // 站点自行重置了画布（换装/resize），bump 状态已失配：恢复干净基线并冷却，
+          // 避免与站点重置逻辑互相触发形成 bump/restore 振荡
+          pvSSRestore();
+          pvSSCooldownUntil = Date.now() + 8000;
+          return;
+        }
+        const need = dwPx > pvSS.origW * 1.05 && dwPx < pvSS.origW * 64;
+        if (!need) pvSSRestore(); // 取景不再需要放大（如切全身/输出变小）时恢复
+        return; // 已处于放大状态，倍率变化不重复 resize
+      }
+      const baseW = view.width || 400;
+      if (baseW >= 768) return; // 画布已是高清 backing（HiDPI），再放大反而破坏渲染对齐，无需 bump
+      if (Date.now() < pvSSCooldownUntil) return; // 失配冷却期
+      const sEst = dwPx > 0 ? dwPx / baseW : 1;
+      if (!(sEst > 1.05 && sEst < 64)) return;
+      const origRes = renderer.resolution;
+      const lw = Math.max(1, Math.round(Number(scr && scr.width) || baseW / Math.max(1e-6, origRes)));
+      const lh = Math.max(1, Math.round(Number(scr && scr.height) || (view.height || 400) / Math.max(1e-6, origRes)));
+      const vw0 = baseW;
+      const wantPx = Math.min(vw0 * sEst, vw0 * 4, 2048 * (vw0 / lw));
+      const res2 = origRes * Math.max(1, wantPx / vw0);
+      if (res2 <= origRes * 1.05) return;
+      ssInFlight = 1;
+      try {
+        renderer.resolution = res2;
+        renderer.resize(lw, lh);
+        if (Math.abs((view.width || 0) - Math.round(lw * res2)) > 4) {
+          renderer.resolution = origRes;
+          renderer.resize(lw, lh);
+          return;
+        }
+        pvSS = { renderer, origRes, lw, lh, origW: Math.round(lw * origRes) };
+        forceRender(app); // WebGL resize 会清空缓冲，立即补渲染一帧再测量
+      } finally {
+        ssInFlight = 0;
+      }
+    } catch {
+      pvSS = null;
+    }
+  }
 
   // 输出尺寸/窗口尺寸未变时跳过 DOM 读写，供实时循环逐帧调用不触发布局
   let previewSizeSig = '';
@@ -1448,6 +1529,8 @@
           previewLoopLast = now;
           drawComposePreview();
         }
+      } else if (pvSS) {
+        pvSSRestore(); // 预览停摆（收起/生成中/后台）时恢复站点原渲染分辨率
       }
       if (raf) raf(step);
       else setTimeout(step, 33);
@@ -1489,10 +1572,23 @@
     // （自定义模式同样需要，否则轮廓测量被裁、截取结果不完整）
     const fit = fitModelsToStage(app, state);
     try {
-      if (fit) forceRender(app);
-      const sil = measureHeadRect(view);
+      // WebGL 画布 preserveDrawingBuffer=false 时，本帧合成后缓冲即失效；
+      // 预览 rAF 可能早于站点 ticker 渲染，测量/取景前强制渲染（含 fit 后的舞台）保证读到有效帧
+      forceRender(app);
+      let sil = measureHeadRect(view);
       lastSil = sil;
-      const draw = renderFrameTo(ctx, view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
+      const vw0 = view.width || 400;
+      const vh0 = view.height || 400;
+      // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
+      const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, composeRatioValue());
+      previewSSApply(app, view, fd0 ? fd0.dw : 0);
+      const vw = view.width || 400;
+      const vh = view.height || 400;
+      if (vw !== vw0 || vh !== vh0) {
+        sil = measureHeadRect(view);
+        lastSil = sil;
+      }
+      const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
     } finally {
       if (fit) {
@@ -1526,6 +1622,9 @@
     const ka = keepAlive;
     const resume = !!(ka && !ka.paused);
     if (resume) ka.paused = true;
+    // 先干净还原预览超采样，导出在自己的 try/finally 里重新 bump，
+    // 避免嵌套记录到放大后的 origRes 导致恢复污染（画布永久卡在高分辨率）
+    pvSSRestore();
     captureInFlight++;
     try {
       if (fit) forceRender(app);
@@ -1553,7 +1652,7 @@
         try {
           const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, mode, ratio);
           const sEst = fd0 ? fd0.dw / vw0 : 1;
-          if (sEst > 1.05 && sEst < 64) {
+          if (sEst > 1.05 && sEst < 64 && vw0 < 768) {
             // resize 参数是逻辑尺寸（autoDensity 与否都适用），必须用 screen 尺寸而非 clientWidth
             const scr = app.screen || renderer.screen || null;
             const lw = Math.max(1, Math.round(Number(scr && scr.width) || vw0 / Math.max(1e-6, renderer.resolution)));
