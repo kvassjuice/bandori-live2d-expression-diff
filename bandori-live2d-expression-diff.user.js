@@ -1727,7 +1727,8 @@
     const fontPx = Math.max(9, Math.round((11 * W) / Math.max(1, cssW)));
     const centerText = (text) => {
       ctx.fillStyle = 'rgba(127,127,127,.75)';
-      ctx.font = `${fontPx}px sans-serif`;
+      // 画布文字同样使用简体中文字体（与面板一致），避免回退到日文字形
+      ctx.font = `${fontPx}px "HarmonyOS Sans SC", "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       try {
@@ -4375,7 +4376,7 @@
           --edp-soft: rgba(255,255,255,.06);
           --edp-shadow: 0 14px 38px rgba(0,0,0,.5), 0 2px 8px rgba(0,0,0,.3);
         }
-        * { box-sizing: border-box; font-family: 'M PLUS Rounded 1c', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+        * { box-sizing: border-box; font-family: 'HarmonyOS Sans SC', 'Source Han Sans SC', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif; }
         .panel { width: min(300px, calc(100vw - 32px)); max-height: calc(100vh - 32px); display:flex; flex-direction:column;
           border-radius: 16px; background: var(--edp-bg); color: var(--edp-text);
           border:1px solid var(--edp-line); box-shadow: var(--edp-shadow); overflow:hidden; backdrop-filter: blur(10px); }
