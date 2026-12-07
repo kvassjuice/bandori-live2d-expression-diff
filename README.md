@@ -15,7 +15,7 @@
 
 1. 安装 Tampermonkey / Violentmonkey
 2. [Greasy Fork](https://greasyfork.org/zh-CN/scripts/609232) · [OpenUserJS](https://openuserjs.org/scripts/kvassjuice/BanG_Dream!_Live2D_%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D) · [直接安装](./bandori-live2d-expression-diff.user.js)
-3. 打开站点，右下角出现面板
+3. 打开站点[live2d.haneoka.org](https://live2d.haneoka.org/) ，右下角出现面板
 
 ## 说明
 
