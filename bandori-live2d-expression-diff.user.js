@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.21.0
+// @version      3.22.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1548,6 +1548,10 @@
   const PREVIEW_RENDER_MAX = 1024;
   let composePreview = { w: 250, h: 250, cssW: 150, cssH: 150 };
   let composePreviewRaf = 0;
+  // 预览取景平滑：动作/姿势/比例切换时，取景窗口用指数平滑跟随目标
+  let pvSmoothSil = null;
+  let pvSmoothRatio = null;
+  let pvSmoothAt = 0;
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
   let captureInFlight = 0;
   let ssInFlight = 0; // 超采样互斥：并发截图时只允许一个 bump，避免恢复值被嵌套污染
@@ -1778,12 +1782,39 @@
       }
       // 切换模型/服装：滑条重置为新模型的标准值，避免沿用上一个模型的数值
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
+      let modelChanged = false;
       if (modelKey && modelKey !== lastPresetModel) {
         lastPresetModel = modelKey;
         ratioUserSet = false;
         composeRatioState = presetRatioForMode(composeMode, sil);
+        modelChanged = true;
       }
-      const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, currentRatioFor(sil), state.backgroundColor);
+      // 取景平滑：动作/姿势/比例变化时用指数平滑，避免预览框瞬间跳动；
+      // 切换模型时直接对齐，不做跨模型滑动。
+      const targetRatio = currentRatioFor(sil);
+      const nowTs = performance.now();
+      const dtMs = pvSmoothAt ? Math.min(80, Math.max(8, nowTs - pvSmoothAt)) : 16;
+      pvSmoothAt = nowTs;
+      const k = modelChanged ? 1 : 1 - Math.exp(-dtMs / 110);
+      if (!pvSmoothSil || !sil) {
+        pvSmoothSil = sil;
+        pvSmoothRatio = targetRatio;
+      } else {
+        const lerp = (a, b) => a + (b - a) * k;
+        pvSmoothSil = {
+          ...sil,
+          top: lerp(pvSmoothSil.top, sil.top),
+          bottom: lerp(pvSmoothSil.bottom, sil.bottom),
+          h: lerp(pvSmoothSil.h, sil.h),
+          left: lerp(pvSmoothSil.left, sil.left),
+          right: lerp(pvSmoothSil.right, sil.right),
+          cx: lerp(pvSmoothSil.cx, sil.cx),
+          headCx: lerp(pvSmoothSil.headCx, sil.headCx),
+        };
+        pvSmoothRatio = lerp(pvSmoothRatio == null ? targetRatio : pvSmoothRatio, targetRatio);
+      }
+      const drawSil = pvSmoothSil || sil;
+      const draw = renderFrameTo(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
       // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
       if (composeMode !== 'custom' && !ratioUserSet) {
