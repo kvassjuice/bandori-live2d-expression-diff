@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.17.0
+// @version      3.18.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -701,8 +701,10 @@
     // 头顶/头宽/头心/颈线（发丝跨脸颊两侧连续，跨度仍等于真实头宽；异色装饰被排除）。
     // 头宽按修正后颈线区间双向校正（偏差 >8% 才替换），无装饰角色结果与旧版一致。
     let topRow = minY;
+    let topTrusted = false;
+    let hairTrusted = false;
+    let hairShapeOk = false;
     let outNeck = neckRow;
-    let faceCx = -1;
     let faceNeckCap = -1;
     {
       const zoneEnd = Math.min(maxY, minY + Math.round(bh * 0.4));
@@ -717,10 +719,18 @@
       let fBot = -1;
       let fL = 1e9;
       let fR = -1;
+      // 脸盒在头顶向下 30% 身高内统计肤色，但只保留靠近该行轮廓中心的部分：
+      // 裸肩、手臂、手扶脸颊会让脸盒单侧外扩，造成偶发水平偏移。
+      // 窗口按头宽放宽到 0.8 倍，脸颊两侧发丝之间的肤色都能保留。
       const faceEnd = Math.min(maxY, minY + Math.round(bh * 0.3));
+      const faceWin = Math.max(4, headW * 0.8);
       for (let y = minY; y <= faceEnd; y++) {
+        if (rowR[y] < 0) continue;
         const base = y * sw;
-        for (let x = minX; x <= maxX; x++) {
+        const rowC = (rowL[y] + rowR[y]) / 2;
+        const xa = Math.max(minX, Math.floor(rowC - faceWin));
+        const xb = Math.min(maxX, Math.ceil(rowC + faceWin));
+        for (let x = xa; x <= xb; x++) {
           const i = (base + x) * 4;
           if (d[i + 3] <= 16) continue;
           const br = (d[i] >> 4) << 4;
@@ -746,9 +756,8 @@
         sX0 = Math.max(0, fL - fw);
         sX1 = Math.min(sw - 1, fR + fw);
         if (fh >= 12) {
-          // 脸部中心=人物本体中轴：歪戴帽/同色头饰会把发色跨度中点带偏，
-          // 导致人物整体偏离中轴线（万圣节南瓜帽实测偏移），故以肤色盒中心为准
-          faceCx = (fL + fR) / 2;
+          // 脸盒只用于发色采样与颈线封顶；水平中轴改由颈部/躯干/包围盒
+          // 三者中位数决定，避免侧扫刘海或耳饰把肤色盒带偏（圣诞装实测偏移 16px）
           // 脸盒高度合理（≤25% 身高）时才给出颈线封顶，防止胸口皮肤劫持脸盒
           if (fh <= Math.round(bh * 0.25)) faceNeckCap = fBot + Math.round(bh * 0.04);
         }
@@ -911,11 +920,14 @@
         return { hTop, neck2, hW, hCx, hSpan, hWRow };
       };
       // 选择规则：在"邻脸验证通过（或无法验证）"的候选中取票数最高者作为发色——
-      // 发丝必然沿脸颊连续出现，帽子/绒边/同色衣即使票数占优（色并入脸高光）也会被
-      // 脸带断开筛掉；颈线/头宽只在头形形状也合理时才采纳，否则保留全轮廓估计
-      // （长发垂胸会让颈线判得过低，此时发顶基准仍然正确）。
+      // 发丝必然沿脸颊连续出现，帽子/绒边/同色衣即使票数占优也会被脸带断开筛掉。
+      // 近白（圣诞帽绒边/高光）优先度最低，先评估有色候选；全部失败时再回退，
+      // 保证真白发角色仍有兜底。
+      const nearWhite = (c) => c[0] >= 235 && c[1] >= 235 && c[2] >= 235;
+      const ordered = candidates.filter((c) => !nearWhite(c)).concat(candidates.filter(nearWhite));
       let best = null;
-      for (const cand of candidates) {
+      let bestTrust = false;
+      for (const cand of ordered) {
         const res = evalCandidate(cand[0], cand[1], cand[2]);
         if (!res || res.hW < 4 || res.hTop > minY + Math.round(bh * 0.25)) continue;
         // 邻脸连续性：真实发丝沿脸颊两侧连续存在；帽锥/绒边/同色衣在脸带中断开。
@@ -942,23 +954,29 @@
           for (let y = res.hTop; y <= res.neck2; y++) if (res.hSpan[y] >= contMin) cont++;
           if (cont / (hh + 1) >= 0.5 && res.hWRow - res.hTop >= hh * 0.3) shapeOk = true;
         }
-        // 候选已按票数降序：首个通过邻脸验证者即最优，立即停止（避免多候选全量扫描拖慢预览帧）
+        // 可采纳条件：头形合理，或候选贴近真实发顶且宽度合理。
+        // 未通过时保留全轮廓估计，避免服装同色把头部量小。
+        const nearTop = res.hTop <= minY + Math.max(2, Math.round(bh * 0.05));
+        const trust = shapeOk || (nearTop && res.hW >= headW * 0.5);
+        // 候选已按近白权重/票数排序：首个通过邻脸验证者即最优，立即停止
         best = { res, votes: cand[3], shapeOk };
+        bestTrust = trust;
         break;
       }
       if (best) {
         const res = best.res;
-        // 采纳发色修正的门槛：头形合理（有正常的颈线收缩），或候选色确实
-        // 位于真实发顶附近且宽度与全轮廓同一量级。否则多为浅色发/长发/
-        // 服装同色导致候选落到衣服上，此时保留全轮廓估计，避免头宽被缩到
-        // 真实值的零头，使头像/胸像取景异常放大。
-        const nearTop = res.hTop <= minY + Math.max(2, Math.round(bh * 0.05));
-        const trust = best.shapeOk || (nearTop && res.hW >= headW * 0.5);
-        if (trust) {
+        // 采纳条件已在候选循环内计算：头形合理，或候选贴近发顶且宽度合理。
+        // 未通过时保留全轮廓估计，避免服装同色把头部量小。
+        hairTrusted = bestTrust;
+        hairShapeOk = best.shapeOk;
+        if (bestTrust) {
           // 硬性约束（最高优先级）：顶部基准一律取真实发顶，
           // 帽子/发饰/头盔/头纱等装饰顶不得作为参考，其超出画面上缘属正常；
           // 发色检测不可信时回退全轮廓顶（锚点偏高，发顶必然完整在框内）
-          if (res.hTop > minY) topRow = res.hTop;
+          if (res.hTop > minY) {
+            topRow = res.hTop;
+            topTrusted = true;
+          }
           if (best.shapeOk && res.neck2 > res.hTop) outNeck = res.neck2;
           // 形状不可信（长发垂胸使颈线过深/找不到）但脸盒可靠：颈线以脸带下缘封顶回退
           if (!best.shapeOk && faceNeckCap >= 0) outNeck = res.neck2 >= 0 ? Math.min(res.neck2, faceNeckCap) : faceNeckCap;
@@ -967,16 +985,29 @@
           if ((best.shapeOk || faceNeckCap >= 0) && Math.abs(res.hW - headW) > headW * 0.08) headW = res.hW;
         }
       }
-      // 水平锚点=人物本体中轴（脸部中心）：歪戴的南瓜帽等会把发色跨度中点
-      // 带偏，导致人物整体偏离中轴线；装饰可超出画面左右缘，本体不许偏
-      if (faceCx >= 0) headCx = faceCx;
+      // 水平锚点=人物本体中轴：颈部中心、躯干段逐行中线中位数、包围盒中心
+      // 三者取中位数。任一估计被歪帽、侧扫刘海、单臂姿势带偏时，中位数仍稳定。
+      const rowC = (y) => (rowL[y] >= 0 ? (rowL[y] + rowR[y]) / 2 : null);
+      const neckY = neckRow >= 0 ? neckRow : headEnd;
+      const neckCx = rowC(neckY) != null ? rowC(neckY) : (minX + maxX) / 2;
+      const torsoCs = [];
+      for (let y = minY + Math.round(bh * 0.35); y <= minY + Math.round(bh * 0.75); y++) {
+        const c = rowC(y);
+        if (c != null) torsoCs.push(c);
+      }
+      torsoCs.sort((a, b) => a - b);
+      const torsoCx = torsoCs.length ? torsoCs[Math.floor(torsoCs.length / 2)] : (minX + maxX) / 2;
+      const bboxCx = (minX + maxX) / 2;
+      headCx = [neckCx, torsoCx, bboxCx].sort((a, b) => a - b)[1];
     }
     // 头高（头顶→颈部收缩）：颈线不可用时回退头高带（头顶+22% 身高）。
-    // 最终再做一次合理性校验：头高不足头宽的 55% 说明头部度量被上衣/装饰
-    // 带偏，回退全轮廓颈线（正常头型不会出现如此扁的"头"）。
+    // 仅当发色候选"形状未通过"却仍被采纳时，才用头高比例兜底回退——
+    // 戴高帽时帽子遮住上半头，可见头发本来就矮，头高/头宽偏小属正常，
+    // 不能因此把发顶锚点退回帽顶。
     let headHS = Math.max(0, (outNeck >= 0 ? outNeck : headEnd) - topRow);
-    if (headW > 0 && headHS > 0 && headHS < headW * 0.55 && neckRow > minY) {
+    if (hairTrusted && !hairShapeOk && headW > 0 && headHS > 0 && headHS < headW * 0.55 && neckRow > minY) {
       topRow = minY;
+      topTrusted = false;
       outNeck = neckRow;
       headW = 0;
       for (let y = minY; y <= neckRow; y++) {
@@ -985,16 +1016,28 @@
       headHS = Math.max(1, neckRow - minY);
     }
     const headH = headHS * ky;
+    // 顶部锚点：发色可信时取真实发顶，帽子/装饰顶允许超出画面上缘；
+    // 不可信时回退全轮廓顶（宁可多留，绝不裁掉头发）。向上额外留 1% 身高保险，
+    // 避免亮色发丝顶端被漏检时误裁。
+    const topPx = topTrusted ? Math.max(minY, topRow - Math.max(1, Math.round(bh * 0.01))) : minY;
+    // 身体宽度（颈部以下）：全身取景按身体宽度拟合，宽帽/头饰不参与，
+    // 允许装饰超出画面左右边界而人物本体完整入框。
+    const bodyStart = outNeck >= 0
+      ? Math.min(maxY, outNeck + Math.max(1, Math.round(bh * 0.02)))
+      : Math.min(maxY, minY + Math.round(bh * 0.2));
+    let bodyW = 0;
+    for (let y = bodyStart; y <= maxY; y++) {
+      if (rowR[y] >= 0) bodyW = Math.max(bodyW, rowR[y] - rowL[y] + 1);
+    }
     return {
-      // 取景顶部一律锚定全轮廓顶（真实最高像素）：发色检测只用于头宽/头高，
-      // 绝不能让它决定截取上边界——亮色/渐变发顶被漏检时就会把头顶整片裁掉。
-      // 帽子等装饰随之入框属正常（宁可多留，不允许头顶缺失）
-      top: Math.min(topRow, minY) * ky,
+      // 顶部以真实发顶为准，装饰超出上缘属正常；发顶始终完整保留
+      top: topPx * ky,
       bottom: maxY * ky,
       left: minX * kx,
       right: maxX * kx,
       w: (maxX - minX + 1) * kx,
-      h: (maxY - minY + 1) * ky,
+      h: (maxY - topPx + 1) * ky,
+      bodyW: Math.max(1, bodyW) * kx,
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
       headH,
@@ -1258,34 +1301,14 @@
   }
 
   // 全身：按头顶→脚底的高度占画面 97% 取景，人物完整保留。
-  // 水平轴取躯干段（35%~75% 身高）逐行轮廓中线的中位数：对称站姿与包围盒
-  // 中心一致；单臂张开等非对称姿势也不会把人物整体带偏；头部自然落在中轴线上。
-  // 人物较宽（如张开手臂）时以宽度为准缩小，保证全身不被左右裁切。
-  function bodyAxisX(sil) {
-    const sp = sil && sil.sample;
-    if (sp && sp.rowL && sp.rowR && sp.maxY > sp.minY) {
-      const h = sp.maxY - sp.minY;
-      const y0 = sp.minY + Math.round(h * 0.35);
-      const y1 = sp.minY + Math.round(h * 0.75);
-      const cs = [];
-      for (let y = y0; y <= y1; y++) {
-        if (sp.rowR[y] < 0 || sp.rowL[y] >= sp.sw) continue;
-        cs.push((sp.rowL[y] + sp.rowR[y]) / 2);
-      }
-      if (cs.length >= 5) {
-        cs.sort((a, b) => a - b);
-        return cs[Math.floor(cs.length / 2)] * sp.kx;
-      }
-    }
-    return sil ? (sil.left + sil.right) / 2 : 0;
-  }
-
+  // 水平轴取人物本体中轴（颈部/躯干/包围盒中位数），头部随之居中；
+  // 宽度按颈部以下的身体宽度拟合，宽帽/头饰允许超出画面左右边界。
   function frameFull(vw, vh, sil, W, H) {
     if (!sil || !(sil.h > 0)) return null;
     const fitH = (H * FULL_FILL) / sil.h;
-    const fitW = (W * 0.98) / Math.max(1, sil.w);
+    const fitW = (W * 0.98) / Math.max(1, sil.bodyW || sil.w);
     const s = clamp(Math.min(fitH, fitW), 0.02, 32);
-    const dx = W / 2 - s * bodyAxisX(sil);
+    const dx = W / 2 - s * sil.headCx;
     const dy = H * TOP_MARGIN - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
