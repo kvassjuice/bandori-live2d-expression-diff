@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.0
+// @version      3.16.1
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
-// @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @supportURL   https://github.com/kvassjuice/bandori-live2d-expression-diff/issues
-// @updateURL    https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
-// @downloadURL  https://raw.githubusercontent.com/kvassjuice/bandori-live2d-expression-diff/main/bandori-live2d-expression-diff.user.js
+// @homepageURL  https://greasyfork.org/zh-CN/scripts/609232
+// @supportURL   https://greasyfork.org/zh-CN/scripts/609232/feedback
+// @updateURL    https://update.greasyfork.org/scripts/609232/BanG%20Dream%21%20Live2D%20%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D.meta.js
+// @downloadURL  https://update.greasyfork.org/scripts/609232/BanG%20Dream%21%20Live2D%20%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D.user.js
 // @require      https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js
 // @grant        none
 // @run-at       document-idle
