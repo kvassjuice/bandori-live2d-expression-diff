@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.11.0
+// @version      3.12.0
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览实时跟随参数变化并与导出共用同一渲染管线（常规尺寸像素一致）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -739,8 +739,33 @@
   const HEAD_H_TARGET = 0.484;
   const AVATAR_HEAD_H_TARGET = 0.673;
   const FULL_FILL = 0.97;
-  const COMPOSE_RATIOS = { avatar: 25, half: 50, full: 100 };
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
+  // 各模式的截取比例（真实物理比例 = 可见身高占「头顶→脚底」全身高的百分比）。
+  // 头像/半身默认值由参考图像素拟合得出（23% / 31%），可在拖动条上自由调整；
+  // 拖动条在默认位置时严格等于标准取景（头宽+头高几何平均校准结果）。
+  const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
+  const composeRatioByMode = { avatar: 23, half: 31, full: 100, custom: 50 };
+  // 最近一次轮廓测量（预览循环逐帧更新），用于计算拖动条默认的真实物理比例
+  let lastSil = null;
+
+  // 当前模式下的标准截取比例（真实物理 %）：头像/半身按最近轮廓测量反推标准取景
+  // 对应的可见身高占比；无测量结果时回退到参考图拟合常数
+  function stdRatioForMode(mode) {
+    if (mode === 'full') return 100;
+    if (mode === 'custom') return composeRatioByMode.custom;
+    const sil = lastSil;
+    const { w: W, h: H } = getOutputSize();
+    if (sil && sil.headW > 0 && sil.headH > 0 && sil.h > 0) {
+      const base = Math.min(W, H);
+      const headFrac = mode === 'avatar' ? AVATAR_HEAD_TARGET : HEAD_TARGET;
+      const headHFrac = mode === 'avatar' ? AVATAR_HEAD_H_TARGET : HEAD_H_TARGET;
+      const sW = (base * headFrac) / sil.headW;
+      const sStd = Math.sqrt(sW * ((base * headHFrac) / sil.headH));
+      const v = (H / (sStd * sil.h)) * 100;
+      if (Number.isFinite(v)) return clamp(Math.round(v), 6, 100);
+    }
+    return COMPOSE_RATIO_STD[mode] || 50;
+  }
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
   function cropWindowBounds(sil, topY, bottomY) {
@@ -805,6 +830,26 @@
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
 
+  // 头像 / 半身 + 真实物理比例拖动条：ratio = 可见身高占全身高（头顶→脚底）的百分比。
+  // 拖动条位于默认位置（±0.5%）时严格返回标准取景（头宽+头高几何平均，参考图校准值）；
+  // 偏离默认时按物理比例反推缩放：可见身高 = ratio% × 全身高，头顶贴留白、头部水平居中。
+  function frameAdjustable(vw, vh, sil, W, H, headFrac, headHFrac, topFrac, ratio) {
+    const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac);
+    if (!std) return null;
+    if (ratio === null || ratio === undefined) return std;
+    const r = Number(ratio);
+    if (!Number.isFinite(r)) return std;
+    const sStd = std.dw / vw;
+    if (!(sStd > 0) || !(sil.h > 0)) return std;
+    const vStd = H / (sStd * sil.h);
+    const v = clamp(r / 100, 0.06, 1.2);
+    if (Math.abs(v - vStd) <= 0.005) return std;
+    const s = clamp(H / (sil.h * v), 0.02, 32);
+    const dx = W / 2 - s * sil.headCx;
+    const dy = H * topFrac - s * sil.top;
+    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
+  }
+
   // 全身：按头顶→脚底的高度占画面 97% 取景，身体水平居中，完整保留人物。
   // 人物较宽（如张开手臂）时以宽度为准缩小，保证全身不被左右裁切。
   function frameFull(vw, vh, sil, W, H) {
@@ -829,11 +874,11 @@
     }
     // 半身像（默认，参考图二）：头宽约占画面 53.6%（头高 48.4%），截到腰胯
     if (!mode || mode === 'half') {
-      return frameFromHead(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN);
+      return frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, ratio);
     }
     // 头像（参考图一）：头宽约占画面 69.5%（头高 67.3%），截至胸口
     if (mode === 'avatar') {
-      return frameFromHead(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN);
+      return frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, ratio);
     }
     // 全身像（参考图三）：人物完整保留，高度约占画面 97%
     if (mode === 'full') {
@@ -855,9 +900,11 @@
   }
 
   function composeRatioValue() {
-    if (composeMode !== 'custom') return COMPOSE_RATIOS[composeMode] || COMPOSE_RATIOS.half;
+    // 头像 / 半身 / 自定义共用「真实物理比例」拖动条；全身固定 100%
+    if (composeMode === 'full') return 100;
     const v = parseFloat(ui.composeRatio && ui.composeRatio.value);
-    return Number.isFinite(v) ? clamp(v, 0, 100) : COMPOSE_RATIOS.half;
+    if (Number.isFinite(v)) return clamp(v, 0, 100);
+    return composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode] || 50;
   }
 
   function mirrorSettings() {
@@ -1059,16 +1106,17 @@
       });
     }
     if (ui.composeRatio) {
-      const r = composeRatioValue();
+      const r = composeMode === 'full' ? 100 : composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode];
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
-      ui.composeRatio.disabled = !zoomOn;
+      ui.composeRatio.disabled = !zoomOn || composeMode === 'full';
       if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(r)}%`;
     }
   }
 
-  // 预览画布：渲染分辨率与输出尺寸一致（上限 512），保证预览与最终图像素对齐；
+  // 预览画布：高清采样——背板分辨率 = 输出尺寸 × 设备像素比（上限 1024），
+  // 在 HiDPI 屏上预览像素密度与屏幕物理像素一致，清晰度与原图匹配，无模糊/像素化；
   // 显示尺寸按屏幕高度与面板宽度自适应，宽高比严格保持不变。
-  const PREVIEW_RENDER_MAX = 512;
+  const PREVIEW_RENDER_MAX = 1024;
   let composePreview = { w: 250, h: 250, cssW: 150, cssH: 150 };
   let composePreviewRaf = 0;
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
@@ -1079,10 +1127,11 @@
   function syncComposePreviewSize() {
     if (!ui.composeCanvas) return;
     const { w, h } = getOutputSize();
-    const sig = `${w}x${h}x${window.innerWidth}x${window.innerHeight}`;
+    const sig = `${w}x${h}x${window.innerWidth}x${window.innerHeight}x${window.devicePixelRatio || 1}`;
     if (sig === previewSizeSig) return;
     previewSizeSig = sig;
-    const renderScale = Math.min(1, PREVIEW_RENDER_MAX / Math.max(1, w, h));
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+    const renderScale = Math.min(dpr, PREVIEW_RENDER_MAX / Math.max(1, w, h));
     const bw = Math.max(1, Math.round(w * renderScale));
     const bh = Math.max(1, Math.round(h * renderScale));
     const maxCss = window.innerHeight >= 900 ? 210 : window.innerHeight >= 800 ? 185 : 150;
@@ -1188,6 +1237,7 @@
     try {
       if (fit) forceRender(app);
       const sil = measureHeadRect(view);
+      lastSil = sil;
       const draw = renderFrameTo(ctx, view, view.width || 400, view.height || 400, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
     } finally {
@@ -3654,7 +3704,7 @@
           zoom: ui.optZoom.checked,
           autoRetry: ui.optAutoRetry.checked,
           composeMode,
-          composeRatio: composeRatioValue(),
+          ratioByMode: { ...composeRatioByMode },
           mirrorH: !!(ui.mirrorH && ui.mirrorH.checked),
           mirrorV: !!(ui.mirrorV && ui.mirrorV.checked),
           outW: ui.optOutW.value,
@@ -3663,6 +3713,7 @@
           collapsed: ui.panel.classList.contains('collapsed'),
           x: Math.round(rect.left),
           y: Math.round(rect.top),
+          pv: pvPos,
         })
       );
     } catch {
@@ -3960,12 +4011,12 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头像：真实头宽约占画面 70%，截至胸口 / 肩线">头像</button>
-              <button type="button" data-mode="half" class="on" title="半身像（默认）：真实头宽约占画面 54%，截至腰胯">半身像</button>
+              <button type="button" data-mode="avatar" title="头像：标准取景头宽约占画面 70%、截至胸口；可用下方比例条按真实身高比例微调裁剪范围">头像</button>
+              <button type="button" data-mode="half" class="on" title="半身像（默认）：标准取景头宽约占画面 54%、截至腰胯；可用下方比例条按真实身高比例微调裁剪范围">半身像</button>
               <button type="button" data-mode="full" title="全身像：自动适配完整人物，身高约占画面 97%">全身像</button>
               <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
             </div>
-            <label class="compose-range">
+            <label class="compose-range" title="真实物理比例：画面内可见身高占「头顶→脚底」全身高的百分比。头像 / 半身默认位置即参考图标准取景">
               <span>截取比例 <b id="composeRatioVal">50%</b></span>
               <input type="range" id="composeRatio" min="0" max="100" step="1" value="50">
             </label>
@@ -4129,8 +4180,13 @@
     if (typeof prefs.zoom === 'boolean') ui.optZoom.checked = prefs.zoom;
     if (typeof prefs.autoRetry === 'boolean') ui.optAutoRetry.checked = prefs.autoRetry;
     if (['avatar', 'half', 'full', 'custom'].includes(prefs.composeMode)) composeMode = prefs.composeMode;
-    if (prefs.composeRatio !== undefined && Number.isFinite(Number(prefs.composeRatio))) {
-      ui.composeRatio.value = String(clamp(Number(prefs.composeRatio), 0, 100));
+    if (prefs.ratioByMode && typeof prefs.ratioByMode === 'object') {
+      ['avatar', 'half', 'full', 'custom'].forEach((k) => {
+        if (Number.isFinite(Number(prefs.ratioByMode[k]))) composeRatioByMode[k] = clamp(Number(prefs.ratioByMode[k]), 0, 100);
+      });
+    } else if (Number.isFinite(Number(prefs.composeRatio))) {
+      // 旧版本单值偏好：仅作为自定义模式的初始比例
+      composeRatioByMode.custom = clamp(Number(prefs.composeRatio), 0, 100);
     }
     if (typeof prefs.mirrorH === 'boolean') ui.mirrorH.checked = prefs.mirrorH;
     if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
@@ -4146,6 +4202,9 @@
       host.style.bottom = 'auto';
       host.style.left = `${clamp(prefs.x, 0, window.innerWidth - 60)}px`;
       host.style.top = `${clamp(prefs.y, 0, window.innerHeight - 40)}px`;
+    }
+    if (prefs.pv && Number.isFinite(prefs.pv.x) && Number.isFinite(prefs.pv.y) && Number.isFinite(prefs.pv.w) && Number.isFinite(prefs.pv.h)) {
+      pvPos = { x: prefs.pv.x, y: prefs.pv.y, w: prefs.pv.w, h: prefs.pv.h };
     }
     if (prefs.collapsed) {
       ui.panel.classList.add('collapsed');
@@ -4296,11 +4355,13 @@
         scheduleComposePreview();
       })
     );
-    // 构图模式 / 自定义比例 / 镜像：即时生效并刷新预览
+    // 构图模式 / 截取比例 / 镜像：即时生效并刷新预览
     ui.composeModes.querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {
         if (!ui.optZoom.checked) return;
         composeMode = b.getAttribute('data-mode') || 'half';
+        // 切换模式时拖动条吸附到该模式的标准真实物理比例（自定义保留用户值）
+        if (composeMode !== 'custom') composeRatioByMode[composeMode] = stdRatioForMode(composeMode);
         syncComposeUI();
         savePrefs();
         scheduleComposePreview();
@@ -4308,8 +4369,11 @@
     });
     ui.composeRatio.addEventListener('input', () => {
       if (ui.composeRatio.disabled) return;
-      composeMode = 'custom';
-      syncComposeUI();
+      const v = clamp(parseFloat(ui.composeRatio.value) || 0, 0, 100);
+      composeRatioByMode[composeMode] = v;
+      // 拖动过程中即时刷新读数（syncComposeUI 在滑块聚焦时不回写，避免打断拖动）
+      if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(v)}%`;
+      // 实时预览循环逐帧读取当前值，拖动过程零延迟同步
       scheduleComposePreview();
     });
     ui.composeRatio.addEventListener('change', savePrefs);
@@ -4361,11 +4425,59 @@
       drag = null;
       savePrefs();
     });
+
+    // 预览匹配浮层：按住标题栏可自由拖动，位置随偏好持久化
+    const pvHd = root.querySelector('.pv-hd');
+    if (pvHd) {
+      pvHd.style.cursor = 'move';
+      pvHd.style.userSelect = 'none';
+      let pvDrag = null;
+      pvHd.addEventListener('pointerdown', (ev) => {
+        if (ev.target.closest('.mini')) return;
+        const layer = ui.previewLayer;
+        const r = layer.getBoundingClientRect();
+        layer.style.left = `${r.left}px`;
+        layer.style.top = `${r.top}px`;
+        layer.style.right = 'auto';
+        layer.style.bottom = 'auto';
+        layer.style.width = `${r.width}px`;
+        layer.style.height = `${r.height}px`;
+        pvDrag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top };
+        pvHd.setPointerCapture(ev.pointerId);
+      });
+      pvHd.addEventListener('pointermove', (ev) => {
+        if (!pvDrag) return;
+        const nx = clamp(ev.clientX - pvDrag.dx, 0, window.innerWidth - 80);
+        const ny = clamp(ev.clientY - pvDrag.dy, 0, window.innerHeight - 40);
+        ui.previewLayer.style.left = `${nx}px`;
+        ui.previewLayer.style.top = `${ny}px`;
+      });
+      pvHd.addEventListener('pointerup', () => {
+        if (!pvDrag) return;
+        pvDrag = null;
+        const r = ui.previewLayer.getBoundingClientRect();
+        pvPos = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+        savePrefs();
+      });
+    }
   }
 
-  // 预览浮层固定在主面板的另一侧，避免与主面板重叠
+  // 预览匹配浮层位置：默认在主面板另一侧；用户拖动过则恢复拖动位置（可自由拖动）
+  let pvPos = null;
   function positionPreviewLayer() {
     if (!ui.previewLayer || !ui.host) return;
+    if (pvPos) {
+      const s = ui.previewLayer.style;
+      s.left = `${clamp(pvPos.x, 0, window.innerWidth - 80)}px`;
+      s.top = `${clamp(pvPos.y, 0, window.innerHeight - 40)}px`;
+      s.right = 'auto';
+      s.bottom = 'auto';
+      s.width = `${pvPos.w}px`;
+      s.height = `${pvPos.h}px`;
+      return;
+    }
+    const s = ui.previewLayer.style;
+    s.left = s.top = s.right = s.bottom = s.width = s.height = '';
     let rect = null;
     try {
       rect = ui.host.getBoundingClientRect();
