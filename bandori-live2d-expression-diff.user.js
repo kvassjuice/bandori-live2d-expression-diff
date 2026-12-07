@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.28.0
+// @version      3.29.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -961,6 +961,7 @@
       headW: Math.max(1, headW) * kx,
       headH,
       headCx: headCx * kx,
+      trusted: hairTrusted,
       sample: {
         sw,
         kx,
@@ -985,6 +986,132 @@
   let ratioUserSet = false;
   let lastSil = null;
   let lastPresetModel = '';
+
+  // 构图基准锁：同一模型/服装在整段预览与整批截图中复用同一套标准取景，
+  // 不会因为动作姿势、抬手、转头导致脸/发测量漂移而忽大忽小。
+  // 只在「发顶可信」的帧建立基准；切换模型/服装（selectedModel 变化）时重建。
+  let composeRef = null;
+
+  function setComposeRef(key, sil, viewW, viewH, force) {
+    if (!key || !sil || !(sil.h > 0)) return false;
+    if (!force && composeRef && composeRef.key === key) return false;
+    composeRef = {
+      key,
+      viewW: viewW || 1,
+      viewH: viewH || 1,
+      sil: {
+        top: sil.top,
+        bottom: sil.bottom,
+        left: sil.left,
+        right: sil.right,
+        w: sil.w,
+        h: sil.h,
+        cx: sil.cx,
+        headW: sil.headW,
+        headH: sil.headH,
+        headCx: sil.headCx,
+        avatarRatio: sil.avatarRatio,
+        halfRatio: sil.halfRatio,
+        bodyW: sil.bodyW,
+        trusted: !!sil.trusted,
+      },
+    };
+    return true;
+  }
+
+  // 把基准测量换算到当前视图尺寸（预览/截图会临时提升渲染分辨率）
+  function composeRefSil(vw, vh) {
+    if (!composeRef) return null;
+    const s = composeRef.sil;
+    const kx = composeRef.viewW > 0 && vw > 0 ? vw / composeRef.viewW : 1;
+    const ky = composeRef.viewH > 0 && vh > 0 ? vh / composeRef.viewH : 1;
+    return {
+      top: s.top * ky,
+      bottom: s.bottom * ky,
+      left: s.left * kx,
+      right: s.right * kx,
+      w: s.w * kx,
+      h: s.h * ky,
+      cx: s.cx * kx,
+      headW: s.headW * kx,
+      headH: s.headH * ky,
+      headCx: s.headCx * kx,
+      avatarRatio: s.avatarRatio,
+      halfRatio: s.halfRatio,
+      bodyW: (s.bodyW || 0) * kx,
+      trusted: s.trusted,
+      sample: null,
+    };
+  }
+
+  // 低分辨率下测量可能不可信（脸太小），临时提升渲染分辨率再测一次。
+  // 返回测量值与当时的视图尺寸；函数退出前恢复原分辨率。
+  function measureAtHigherRes(app, view) {
+    const renderer = app && app.renderer;
+    if (!renderer || typeof renderer.resolution !== 'number' || typeof renderer.resize !== 'function') return null;
+    const origRes = renderer.resolution;
+    const scr = app.screen || renderer.screen || null;
+    const lw = Math.max(1, Math.round(Number(scr && scr.width) || (view.width || 400) / Math.max(1e-6, origRes)));
+    const lh = Math.max(1, Math.round(Number(scr && scr.height) || (view.height || 400) / Math.max(1e-6, origRes)));
+    if (lw <= 0 || lh <= 0) return null;
+    const targetW = 900;
+    if ((view.width || 0) >= targetW) return null;
+    const res2 = origRes * Math.min(4, targetW / Math.max(1, view.width || 400));
+    if (!(res2 > origRes * 1.05)) return null;
+    try {
+      renderer.resolution = res2;
+      renderer.resize(lw, lh);
+      forceRender(app);
+      if (Math.abs((view.width || 0) - Math.round(lw * res2)) > 8) return null;
+      const sil = measureHeadRect(view);
+      return sil ? { sil, vw: view.width, vh: view.height } : null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        renderer.resolution = origRes;
+        renderer.resize(lw, lh);
+        forceRender(app);
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  // 在模型稳定（未播放动作）时建立当前模型的构图基准。
+  // 预览、单模型批量、选角色批量在开始前都会调用一次，保证整批图片大小一致。
+  function primeComposeRef(state) {
+    if (!state) return;
+    const key = state.selectedModel || '';
+    if (!key) return;
+    if (composeRef && composeRef.key === key && composeRef.sil.trusted) return;
+    const app = state.handle && state.handle.getApp ? state.handle.getApp() : null;
+    const view = app && (app.view || app.canvas);
+    if (!view) return;
+    readTfState(state);
+    const fit = fitModelsToStage(app, state);
+    let ref = null;
+    try {
+      forceRender(app);
+      let sil = measureHeadRect(view);
+      if (sil && sil.trusted) {
+        ref = { sil, vw: view.width, vh: view.height };
+      } else {
+        ref = measureAtHigherRes(app, view);
+        if (ref && !ref.sil.trusted) ref = null;
+      }
+      if (!ref && sil) {
+        // 极少数模型测不到可信发顶：仍用当前帧建立基准，保证批内一致
+        ref = { sil, vw: view.width, vh: view.height };
+      }
+    } finally {
+      if (fit) {
+        fit();
+        forceRender(app);
+      }
+    }
+    if (ref) setComposeRef(key, ref.sil, ref.vw, ref.vh, true);
+  }
 
   // 当前模型下该模式的标准比例
   function presetRatioForMode(mode, sil) {
@@ -1189,6 +1316,72 @@
     return draw;
   }
 
+  // 预览取景器：截图区域外也显示模型（帽冠/身体可超出画框），
+  // 框内用与导出完全相同的 renderFrameTo 渲染，框外压暗并描边标出截图范围。
+  // 这样预览既能看到被裁掉的部分，又能确认框内就是最终成图。
+  const PV_OVERFLOW = 0.22; // 框外多显示的源区域比例（相对截图窗口）
+  let pvViewScratch = null;
+  function previewViewScratch(W, H) {
+    if (!pvViewScratch) pvViewScratch = document.createElement('canvas');
+    if (pvViewScratch.width !== W) pvViewScratch.width = W;
+    if (pvViewScratch.height !== H) pvViewScratch.height = H;
+    return pvViewScratch;
+  }
+
+  function renderPreviewViewfinder(ctx, view, vw, vh, sil, W, H, mode, ratio, bgValue, tf) {
+    if (!ctx || !view || !(W > 0) || !(H > 0)) return null;
+    const draw = buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf);
+    if (!draw) return null;
+    const vwSafe = Math.max(1, vw);
+    const vhSafe = Math.max(1, vh);
+    const padX = draw.sw * PV_OVERFLOW;
+    const padY = draw.sh * PV_OVERFLOW;
+    const ex0 = Math.max(0, draw.sx - padX);
+    const ey0 = Math.max(0, draw.sy - padY);
+    const ex1 = Math.min(vwSafe, draw.sx + draw.sw + padX);
+    const ey1 = Math.min(vhSafe, draw.sy + draw.sh + padY);
+    const ew = Math.max(1, ex1 - ex0);
+    const eh = Math.max(1, ey1 - ey0);
+    const scale = Math.min(W / ew, H / eh);
+    const ox = (W - ew * scale) / 2;
+    const oy = (H - eh * scale) / 2;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    // 框外模型：按源画面绘制，超出截图区域的部分保持可见
+    blitHigh(ctx, view, ex0, ey0, ew, eh, ox, oy, ew * scale, eh * scale);
+    const fx = ox + (draw.sx - ex0) * scale;
+    const fy = oy + (draw.sy - ey0) * scale;
+    const fw = Math.max(1, draw.sw * scale);
+    const fh = Math.max(1, draw.sh * scale);
+    pvLastFrameRect = { x: fx, y: fy, w: fw, h: fh, W, H };
+    // 框外压暗，突出截图范围
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.26)';
+    ctx.fillRect(0, 0, W, fy);
+    ctx.fillRect(0, fy + fh, W, Math.max(0, H - fy - fh));
+    ctx.fillRect(0, fy, fx, fh);
+    ctx.fillRect(fx + fw, fy, Math.max(0, W - fx - fw), fh);
+    ctx.restore();
+    // 框内：与导出完全相同的渲染结果
+    ctx.clearRect(fx, fy, fw, fh);
+    const sc = previewViewScratch(W, H);
+    const sctx = sc.getContext('2d');
+    if (sctx) {
+      sctx.setTransform(1, 0, 0, 1, 0, 0);
+      renderFrameTo(sctx, view, vw, vh, sil, W, H, mode, ratio, bgValue, tf);
+      ctx.drawImage(sc, 0, 0, W, H, fx, fy, fw, fh);
+    }
+    // 截图边界：外深内白，任何背景下都清晰
+    const lw = Math.max(1, Math.round(W / 180));
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.lineWidth = lw + 1;
+    ctx.strokeRect(fx + 0.5, fy + 0.5, fw - 1, fh - 1);
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.lineWidth = lw;
+    ctx.strokeRect(fx + 0.5, fy + 0.5, fw - 1, fh - 1);
+    return draw;
+  }
+
   // 强制按当前状态重绘一帧：后台标签页 rAF 暂停时，确保画布拿到最新画面
   function forceRender(app) {
     if (!app) return;
@@ -1333,6 +1526,8 @@
   // 显示尺寸按屏幕高度与面板宽度自适应，宽高比严格保持不变。
   const PREVIEW_RENDER_MAX = 1024;
   let composePreview = { w: 250, h: 250, cssW: 150, cssH: 150 };
+  // 最近一帧取景器里截图边框的位置（预览画布坐标），供调试/验证与后续 UI 使用
+  let pvLastFrameRect = null;
   let composePreviewRaf = 0;
   // 预览取景平滑：动作/姿势/比例切换时，取景窗口用指数平滑跟随目标
   let pvSmoothSil = null;
@@ -1561,56 +1756,74 @@
       // 比例拖动期间：复用最近测量、跳过高开销的超采样切换，保证拖动丝滑
       const nowPv = performance.now();
       const ratioActive = nowPv - ratioInputAt < 180;
-      let sil;
-      if (ratioActive && lastSil && nowPv - lastMeasureAt < 120) {
+      const modelKey = state && state.selectedModel ? state.selectedModel : '';
+      if (composeRef && composeRef.key !== modelKey) composeRef = null;
+      let sil = null;
+      if (ratioActive && composeRef) {
+        sil = composeRefSil(view.width || 400, view.height || 400);
+      } else if (ratioActive && lastSil && nowPv - lastMeasureAt < 120) {
         sil = lastSil;
       } else {
         sil = measureHeadRect(view);
         lastMeasureAt = nowPv;
+        // 只在发顶可信时建立基准；已有可信基准则不再被动作姿势改写
+        if (modelKey && sil && sil.trusted && (!composeRef || !composeRef.sil.trusted)) {
+          setComposeRef(modelKey, sil, view.width, view.height, true);
+        }
       }
-      lastSil = sil;
+      let refSil = composeRef ? composeRefSil(view.width || 400, view.height || 400) : sil;
+      lastSil = refSil;
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
-      const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, currentRatioFor(sil));
+      const fd0 = buildFrameDraw(view, vw0, vh0, refSil, W, H, composeMode, currentRatioFor(refSil));
       // 传入"等效目标像素宽"=画布宽×局部放大率，自定义模式截取范围小也能正确提升分辨率
       if (!ratioActive) previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
-        sil = measureHeadRect(view);
-        lastSil = sil;
+        if (composeRef) {
+          refSil = composeRefSil(vw, vh);
+        } else {
+          sil = measureHeadRect(view);
+          if (modelKey && sil && sil.trusted) {
+            setComposeRef(modelKey, sil, vw, vh, true);
+            refSil = composeRefSil(vw, vh);
+          } else {
+            refSil = sil;
+          }
+        }
+        lastSil = refSil;
       }
       // 切换模型/服装：滑条重置为新模型的标准值，避免沿用上一个模型的数值
-      const modelKey = state && state.selectedModel ? state.selectedModel : '';
       let modelChanged = false;
       if (modelKey && modelKey !== lastPresetModel) {
         lastPresetModel = modelKey;
         ratioUserSet = false;
-        composeRatioState = presetRatioForMode(composeMode, sil);
+        composeRatioState = presetRatioForMode(composeMode, refSil);
         modelChanged = true;
       }
       // 取景平滑：动作/姿势/比例变化时用指数平滑，避免预览框瞬间跳动；
       // 切换模型时直接对齐，不做跨模型滑动。
-      const targetRatio = currentRatioFor(sil);
+      const targetRatio = currentRatioFor(refSil);
       const nowTs = performance.now();
       const dtMs = pvSmoothAt ? Math.min(80, Math.max(8, nowTs - pvSmoothAt)) : 16;
       pvSmoothAt = nowTs;
       const k = modelChanged ? 1 : 1 - Math.exp(-dtMs / 110);
-      if (!pvSmoothSil || !sil) {
-        pvSmoothSil = sil;
+      if (!pvSmoothSil || !refSil) {
+        pvSmoothSil = refSil;
         pvSmoothRatio = targetRatio;
       } else {
         const lerp = (a, b) => a + (b - a) * k;
         pvSmoothSil = {
-          ...sil,
-          top: lerp(pvSmoothSil.top, sil.top),
-          bottom: lerp(pvSmoothSil.bottom, sil.bottom),
-          h: lerp(pvSmoothSil.h, sil.h),
-          left: lerp(pvSmoothSil.left, sil.left),
-          right: lerp(pvSmoothSil.right, sil.right),
-          cx: lerp(pvSmoothSil.cx, sil.cx),
-          headCx: lerp(pvSmoothSil.headCx, sil.headCx),
+          ...refSil,
+          top: lerp(pvSmoothSil.top, refSil.top),
+          bottom: lerp(pvSmoothSil.bottom, refSil.bottom),
+          h: lerp(pvSmoothSil.h, refSil.h),
+          left: lerp(pvSmoothSil.left, refSil.left),
+          right: lerp(pvSmoothSil.right, refSil.right),
+          cx: lerp(pvSmoothSil.cx, refSil.cx),
+          headCx: lerp(pvSmoothSil.headCx, refSil.headCx),
         };
         pvSmoothRatio = lerp(pvSmoothRatio == null ? targetRatio : pvSmoothRatio, targetRatio);
       }
@@ -1628,11 +1841,11 @@
         };
       }
       const drawSil = pvSmoothSil || sil;
-      const draw = renderFrameTo(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor, pvTf);
+      const draw = renderPreviewViewfinder(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor, pvTf);
       if (!draw) return centerText('无法测量构图');
       // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
       if (composeMode !== 'custom' && !ratioUserSet) {
-        const cur = currentRatioFor(sil);
+        const cur = currentRatioFor(refSil);
         if (ui.composeRatio && document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(cur);
         if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(cur)}%`;
       }
@@ -1694,19 +1907,25 @@
       let vw = vw0;
       let vh = vh0;
       let sil = autoZoom ? measureHeadRect(view) : null;
-      // 切换模型/服装：非自定义模式重置为新模型的标准值，批量生成逐模型自适应
+      // 构图基准：同一模型复用可信基准，动作姿势不会改变输出大小
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
+      if (composeRef && composeRef.key !== modelKey) composeRef = null;
+      if (autoZoom && modelKey && sil && sil.trusted && (!composeRef || !composeRef.sil.trusted)) {
+        setComposeRef(modelKey, sil, vw0, vh0, true);
+      }
+      let refSil = composeRef ? composeRefSil(vw0, vh0) : sil;
+      // 切换模型/服装：非自定义模式重置为新模型的标准值，批量生成逐模型自适应
       if (modelKey && modelKey !== lastPresetModel) {
         lastPresetModel = modelKey;
         ratioUserSet = false;
-        composeRatioState = presetRatioForMode(mode, sil);
+        composeRatioState = presetRatioForMode(mode, refSil);
       }
-      const ratio = currentRatioFor(sil);
+      const ratio = currentRatioFor(refSil);
       const renderer = app.renderer;
       let restoreSS = null;
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
         try {
-          const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, mode, ratio);
+          const fd0 = buildFrameDraw(view, vw0, vh0, refSil, W, H, mode, ratio);
           // 放大率=输出像素/源像素：自定义模式只截取局部源区域，必须按局部放大率
           // 提升渲染分辨率，否则截取范围越小越糊（与头像/半身同等清晰）
           const sEst = fd0 ? fd0.dw / Math.max(1, fd0.sw) : 1;
@@ -1740,7 +1959,19 @@
                   forceRender(app);
                   vw = view.width || vw0;
                   vh = view.height || vh0;
-                  if (autoZoom) sil = measureHeadRect(view);
+                  if (autoZoom) {
+                    if (composeRef) {
+                      refSil = composeRefSil(vw, vh);
+                    } else {
+                      sil = measureHeadRect(view);
+                      if (modelKey && sil && sil.trusted) {
+                        setComposeRef(modelKey, sil, vw, vh, true);
+                        refSil = composeRefSil(vw, vh);
+                      } else {
+                        refSil = sil;
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1754,7 +1985,7 @@
         }
       }
       try {
-        renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, state.backgroundColor, tfState);
+        renderFrameTo(ctx, view, vw, vh, refSil, W, H, mode, ratio, state.backgroundColor, tfState);
       } finally {
         if (restoreSS) {
           restoreSS();
@@ -2001,9 +2232,12 @@
     }
   }
 
-  // 快速模式的额外等待间隔（秒 → 毫秒）：0.001–10 秒，默认 0.01 秒
+  // 快速模式的额外等待间隔（秒 → 毫秒）：面板可填 0.001–10 秒；
+  // 但截图前至少等待 120ms，确保动作/表情最后一帧与站点渲染完全落定，
+  // 避免 0.01 秒等极短等待截到过渡帧。
   function fastDelayMs() {
-    return clamp(Math.round((Number(ui.optDelay.value) || 0.01) * 1000), 1, 10000);
+    const user = clamp(Math.round((Number(ui.optDelay.value) || 0.01) * 1000), 1, 10000);
+    return Math.max(120, user);
   }
 
   // 读取动作时长：解析站点资源里的 .mtn / .motion3.json（按模型缓存）
@@ -2704,6 +2938,8 @@
         await workerSleep(500);
         forceRender(state.handle.getApp && state.handle.getApp());
       }
+      // 批量开始前用稳定姿势建立构图基准，保证整批图片大小一致
+      primeComposeRef(state);
 
       zip = zipOk ? new window.JSZip() : null;
       const usedNames = new Set();
@@ -3942,6 +4178,8 @@
               // 刚加载完先渲染一帧再截图，避免截到加载中的空白/半成品画面
               await workerSleep(500);
               forceRender(app);
+              // 每套服装加载完成后用稳定姿势建立构图基准，整批同款尺寸一致
+              primeComposeRef(state);
               const tasks = [];
               if (mode === 'full' || !state.expressions.length) {
                 tasks.push(...buildFullTasks(state));
