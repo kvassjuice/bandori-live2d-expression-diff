@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.14.0
+// @version      3.14.1
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、按范围下载、ZIP 打包、失败自动重试；头像/半身/全身/自定义构图（真实物理比例裁剪条可微调，头顶以头发为准，不受帽子耳饰影响），构图预览实时高清、导出超采样清晰不发糊，支持镜像与自定义尺寸，后台标签页持续生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1555,7 +1555,7 @@
   // 暂停闸门：任务边界处挂起循环，保留 zip/进度/上下文；终止信号可随时打断
   async function pauseGate(signal) {
     if (!run.paused) return;
-    ui.progText.textContent = '已暂停 · 站点已恢复交互，点「继续」从断点恢复';
+    ui.progText.textContent = '已暂停，点「继续」从断点恢复';
     // 暂停时彻底释放对站点渲染的控制：停掉保活泵、恢复站点 ticker 与模型自更新，
     // 否则后台泵会持续占满主线程，导致站点下拉能展开但点选无响应。
     try {
@@ -2357,14 +2357,14 @@
     // 一键重试时复用同一组任务与参数，无需用户重新配置
     const retryTasks = opts.retry || (() => runTasks(state, tasks, base, suffix));
     if (autoRetryActive) {
-      showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryTasks, '生成图片');
+      showFailure('自动重试进行中，请等待完成。', retryTasks, '生成图片');
       return;
     }
     // 开始新任务前先导出上次未处理的打包队列，避免旧结果被覆盖
     if (packQueue.count) {
       const okFlush = await flushPackQueue('开始新任务前自动打包');
       if (!okFlush) {
-        showFailure('上次未打包的结果导出失败，请先重新打包。', () => packNow(), '导出打包队列');
+        showFailure('上次打包导出失败，请重新打包。', () => packNow(), '导出打包队列');
         return;
       }
     }
@@ -2535,7 +2535,7 @@
       if (skipped.length) logWarn(`本批因卡顿跳过 ${skipped.length} 帧：`, skipped);
       if (failed.length || skipped.length) {
         const n = failed.length + skipped.length;
-        showFailure(`本批完成，但有 ${n} 帧未生成成功，可整批重试。`, retryTasks, '生成图片');
+        showFailure(`完成，${n} 帧失败，可整批重试。`, retryTasks, '生成图片');
       } else {
         clearFailure();
       }
@@ -2603,12 +2603,12 @@
   async function runBatch() {
     if (run.active || matching) return;
     const retryBatch = () => runBatch();
-    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryBatch, '智能匹配并生成');
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成。', retryBatch, '智能匹配并生成');
     const state = await waitForPageState();
-    if (!state) return showFailure('未检测到已加载的模型，请先选择角色与模型。', retryBatch, '智能匹配并生成');
+    if (!state) return showFailure('未检测到模型，请先选择角色与模型。', retryBatch, '智能匹配并生成');
     const motionKeys = state.motions ? Object.keys(state.motions) : [];
     if (!motionKeys.length) return showFailure('该模型没有可用动作。', retryBatch, '智能匹配并生成');
-    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryBatch, '智能匹配并生成');
+    if (siteBatchRunning()) return showFailure('原站差分生成中，请等待完成。', retryBatch, '智能匹配并生成');
     const base = sanitize(state.customName && state.customName.trim() ? state.customName.trim() : state.selectedModel || 'model');
 
     if (!state.expressions.length) {
@@ -2649,12 +2649,12 @@
   async function runScope() {
     if (run.active || matching) return;
     const retryScope = () => runScope();
-    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再开始新的生成任务。', retryScope, '范围下载');
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成。', retryScope, '范围下载');
     const state = await waitForPageState();
-    if (!state) return showFailure('未检测到已加载的模型，请先选择角色与模型。', retryScope, '范围下载');
+    if (!state) return showFailure('未检测到模型，请先选择角色与模型。', retryScope, '范围下载');
     const motionKeys = state.motions ? Object.keys(state.motions) : [];
     if (!motionKeys.length) return showFailure('该模型没有可用动作。', retryScope, '范围下载');
-    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryScope, '范围下载');
+    if (siteBatchRunning()) return showFailure('原站差分生成中，请等待完成。', retryScope, '范围下载');
     const scope = ui.scopeSel.value;
     const curM = currentMotionName(state);
     const curE = currentExpressionName(state);
@@ -3112,8 +3112,8 @@
   async function openPicker() {
     if (run.active || matching || ui.pkPick.loading) return;
     const retryOpen = () => openPicker();
-    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成后再选择角色 / 服装。', retryOpen, '选择角色 / 服装');
-    if (siteBatchRunning()) return showFailure('原站差分正在生成中，请等待其完成。', retryOpen, '选择角色 / 服装');
+    if (autoRetryActive) return showFailure('自动重试进行中，请等待完成。', retryOpen, '选择角色 / 服装');
+    if (siteBatchRunning()) return showFailure('原站差分生成中，请等待完成。', retryOpen, '选择角色 / 服装');
     clearFailure();
     ui.picker.classList.add('open');
     // 已有来源且加载过：保留上次勾选，直接展示
@@ -3442,7 +3442,7 @@
     const retrySelections = snapshotSelection(pending);
     const retryRun = () => runSelectionFlow(source, retrySelections, mode);
     if (siteBatchRunning()) {
-      showFailure('原站差分正在生成中，请等待其完成后再重试。', retryRun, '批量生成');
+      showFailure('原站差分生成中，完成后再重试。', retryRun, '批量生成');
       return { started: false, cancelled: false };
     }
     if (typeof window.JSZip === 'undefined') {
@@ -3453,7 +3453,7 @@
     if (!opts.zip && packQueue.count) {
       const okFlush = await flushPackQueue('开始新任务前自动打包');
       if (!okFlush) {
-        showFailure('上次未打包的结果导出失败，请先重新打包。', () => packNow(), '导出打包队列');
+        showFailure('上次打包导出失败，请重新打包。', () => packNow(), '导出打包队列');
         return { started: false, cancelled: false };
       }
     }
@@ -4189,18 +4189,18 @@
               <label><input type="checkbox" id="optZip" checked> 打包成 ZIP</label>
               <label><input type="checkbox" id="optPlain" checked> 默认表情</label>
               <label><input type="checkbox" id="optZoom" checked> 自动构图</label>
-              <label title="失败、卡顿跳过或图片不完整的模型会自动重试，最多 3 次"><input type="checkbox" id="optAutoRetry" checked> 自动重试失败</label>
+              <label title="失败/卡顿/不完整项自动重试，最多 3 次"><input type="checkbox" id="optAutoRetry" checked> 自动重试失败</label>
             </div>
             <label class="check-wide"><input type="checkbox" id="optFast" checked> 快速生成（等待 <input type="number" id="optDelay" class="num" value="0.01" min="0.001" max="10" step="any"> 秒）</label>
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头像：标准取景头宽约占画面 70%、截至胸口；可用下方比例条按真实身高比例微调裁剪范围">头像</button>
-              <button type="button" data-mode="half" class="on" title="半身像（默认）：标准取景头宽约占画面 54%、截至腰胯；可用下方比例条按真实身高比例微调裁剪范围">半身像</button>
-              <button type="button" data-mode="full" title="全身像：自动适配完整人物，身高约占画面 97%">全身像</button>
-              <button type="button" data-mode="custom" title="自定义：按头顶到脚底的比例截取">自定义</button>
+              <button type="button" data-mode="avatar" title="头宽约 70%、截到胸口；比例条按真实身高微调">头像</button>
+              <button type="button" data-mode="half" class="on" title="默认：头宽约 54%、截到腰胯；比例条按真实身高微调">半身像</button>
+              <button type="button" data-mode="full" title="自动适配完整人物，身高约占 97%">全身像</button>
+              <button type="button" data-mode="custom" title="按头顶→脚底比例截取">自定义</button>
             </div>
-            <label class="compose-range" title="真实物理比例：画面内可见身高占「头顶→脚底」全身高的百分比。头像 / 半身默认位置即参考图标准取景">
+            <label class="compose-range" title="可见身高占全身高（头顶→脚底）的百分比；默认位置即标准取景">
               <span>截取比例 <b id="composeRatioVal">50%</b></span>
               <input type="range" id="composeRatio" min="0" max="100" step="1" value="50">
             </label>
@@ -4235,7 +4235,7 @@
               <div class="fb-title" id="failTitle">操作失败</div>
               <div class="fb-text" id="failText"></div>
             </div>
-            <button class="fb-retry" id="failRetry" title="按相同参数重新执行上一次失败的操作">重试</button>
+            <button class="fb-retry" id="failRetry" title="以相同参数重试">重试</button>
           </div>
           <div class="result-detail" id="resultDetail">
             <div class="rd-head">本次未完成项<span class="sp"></span>
@@ -4244,13 +4244,13 @@
             </div>
             <div class="rd-body" id="rdBody"></div>
             <div class="rd-foot">
-              <button class="rd-all" id="rdRetryAll" title="一键重试全部未完成项">↻ 重试全部未完成项</button>
+              <button class="rd-all" id="rdRetryAll">↻ 重试全部未完成项</button>
             </div>
           </div>
           <div class="pack-bar" id="packBar">
             <span id="packInfo">待打包 0 张</span>
             <span class="sp"></span>
-            <button class="pack-btn" id="packBtn" title="将打包队列中的全部结果下载为 ZIP">直接打包</button>
+            <button class="pack-btn" id="packBtn" title="下载队列全部结果为 ZIP">直接打包</button>
           </div>
         </div>
       </div>
@@ -4420,7 +4420,7 @@
       if (!run.active) return;
       run.paused = !run.paused;
       setPauseUI(run.paused);
-      if (run.paused) ui.progText.textContent = '已暂停 · 站点已恢复交互，点「继续」从断点恢复';
+      if (run.paused) ui.progText.textContent = '已暂停，点「继续」从断点恢复';
     });
     ui.btnPreview.addEventListener('click', () => {
       togglePreview().catch((e) => setPreviewError('预览失败：' + (e && e.message ? e.message : e)));
@@ -4464,7 +4464,7 @@
         }
       }
       btn.textContent = ok ? '✓' : '×';
-      btn.title = ok ? '已复制清单' : '复制失败，请手动选择文本';
+      btn.title = ok ? '已复制' : '复制失败，请手动选择';
       setTimeout(() => {
         btn.textContent = '⧉';
         btn.title = '复制清单';
@@ -4705,7 +4705,7 @@
     const state = readPageState();
     if (!state) {
       const loaded = !!findViewerCanvas();
-      setPreviewError(loaded ? '模型已加载，正在读取动作 / 表情…' : '未检测到模型（请先选择角色与模型）。');
+      setPreviewError(loaded ? '模型已加载，正在读取动作 / 表情…' : '未检测到模型，请先选择角色与模型。');
       return;
     }
     if (!state.expressions.length) {
@@ -4813,7 +4813,7 @@
       const name = shortFileName({ motion: m.motion, expr: m.expr });
       const card = document.createElement('div');
       card.className = 'pv-card';
-      card.title = m.via ? `匹配方式：${m.via}，分值 ${Math.round(m.score)}` : '点击在画布预览';
+      card.title = m.via ? `${m.via} · ${Math.round(m.score)}分` : '点击在画布预览';
       const thumb = document.createElement('div');
       thumb.className = 'pv-thumb';
       const ph = document.createElement('span');
@@ -4826,7 +4826,7 @@
       const dl = document.createElement('button');
       dl.className = 'pv-dl';
       dl.textContent = '⤓';
-      dl.title = '下载该差分（单帧）';
+      dl.title = '下载单帧';
       dl.addEventListener('click', (ev) => {
         ev.stopPropagation();
         const st = readPageState() || state;
@@ -5002,7 +5002,7 @@
           const btn = document.createElement('button');
           btn.className = 'rd-retry';
           btn.textContent = '重试并入包';
-          btn.title = '重新生成该模型，结果加入打包队列';
+          btn.title = '重新生成并入包';
           btn.disabled = !!run.active || autoRetryActive;
           btn.addEventListener('click', () => {
             Promise.resolve(retryResultItem(item)).catch((e) => {
@@ -5023,8 +5023,8 @@
     if (ui.rdRetryAll) {
       ui.rdRetryAll.disabled = !retryableCount || !!run.active || autoRetryActive;
       ui.rdRetryAll.title = retryableCount
-        ? '一键重试全部未完成项'
-        : '当前清单为单模型结果，请使用上方失败提示的重试按钮';
+        ? '重试全部未完成项'
+        : '单模型结果，请用失败提示中的重试';
     }
   }
 
@@ -5109,7 +5109,7 @@
       return;
     }
     if (typeof window.JSZip === 'undefined') {
-      showFailure('JSZip 未加载，无法重试并加入打包队列。', () => retryAllFailed(), '重试未完成项');
+      showFailure('JSZip 未加载，无法重试入包。', () => retryAllFailed(), '重试未完成项');
       return;
     }
     mergeResultArrays(batchResult.failed, batchResult.skipped);
@@ -5227,7 +5227,7 @@
     const retrySelf = () => retryResultItem(item, opts);
     if (run.active || (autoRetryActive && !opts.auto)) {
       logWarn('当前有任务正在生成，请稍后再重试该模型');
-      showFailure('当前有任务正在生成，请等待完成后再重试该模型。', retrySelf, '重试并入包');
+      showFailure('有任务生成中，完成后再重试。', retrySelf, '重试并入包');
       return { skipped: true, cancelled: false };
     }
     if (typeof window.JSZip === 'undefined') {
@@ -5235,7 +5235,7 @@
       return { skipped: true, cancelled: false };
     }
     if (siteBatchRunning()) {
-      showFailure('原站差分正在生成中，请等待其完成。', retrySelf, '重试并入包');
+      showFailure('原站差分生成中，请等待完成。', retrySelf, '重试并入包');
       return { skipped: true, cancelled: false };
     }
     // 先从清单移除目标项；若再次失败会以新状态重新加入，避免重复条目
