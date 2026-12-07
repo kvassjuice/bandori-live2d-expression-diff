@@ -2,7 +2,7 @@
 
 [live2d.haneoka.org](https://live2d.haneoka.org/) 的用户脚本：批量生成 Live2D 动作 × 表情差分，自动截图、打包 ZIP。
 
-当前版本：**3.20.0**
+当前版本：**3.21.0**
 
 ## 功能
 

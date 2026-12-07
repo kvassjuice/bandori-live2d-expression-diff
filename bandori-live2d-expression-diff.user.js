@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.20.0
+// @version      3.21.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -704,6 +704,7 @@
     let topTrusted = false;
     let hairTrusted = false;
     let hairShapeOk = false;
+    let hairColor = null;
     let outNeck = neckRow;
     let faceNeckCap = -1;
     {
@@ -959,7 +960,7 @@
         const nearTop = res.hTop <= minY + Math.max(2, Math.round(bh * 0.05));
         const trust = shapeOk || (nearTop && res.hW >= headW * 0.5);
         // 候选已按近白权重/票数排序：首个通过邻脸验证者即最优，立即停止
-        best = { res, votes: cand[3], shapeOk };
+        best = { res, votes: cand[3], shapeOk, color: [cand[0], cand[1], cand[2]] };
         bestTrust = trust;
         break;
       }
@@ -969,6 +970,7 @@
         // 未通过时保留全轮廓估计，避免服装同色把头部量小。
         hairTrusted = bestTrust;
         hairShapeOk = best.shapeOk;
+        hairColor = best.color || null;
         if (bestTrust) {
           // 硬性约束（最高优先级）：顶部基准一律取真实发顶，
           // 帽子/发饰/头盔/头纱等装饰顶不得作为参考，其超出画面上缘属正常；
@@ -1026,7 +1028,38 @@
     // 顶部锚点：发色可信时取真实发顶，帽子/装饰顶允许超出画面上缘；
     // 不可信时回退全轮廓顶（宁可多留，绝不裁掉头发）。向上额外留 1% 身高保险，
     // 避免亮色发丝顶端被漏检时误裁。
-    const topPx = topTrusted ? Math.max(minY, topRow - Math.max(1, Math.round(bh * 0.01))) : minY;
+    let topPx = topTrusted ? Math.max(minY, topRow - Math.max(1, Math.round(bh * 0.01))) : minY;
+    // 智能发顶二次校验：用发色在整幅轮廓内从最高行向下扫，找到第一片发色像素
+    // 就把上边界移到它上方 1% 身高处。即使发顶高光/浅色发丝未被候选识别，
+    // 也不会被裁掉；帽子颜色与发色差异大时不会被这条规则拉进画面。
+    if (hairTrusted && hairColor) {
+      const [hr, hg, hb] = hairColor;
+      const loose2 = 150 * 150;
+      for (let y = minY; y < topPx; y++) {
+        const base = y * sw;
+        let cnt = 0;
+        for (let x = minX; x <= maxX; x++) {
+          const i = (base + x) * 4;
+          if (d[i + 3] <= 16) continue;
+          const r = d[i];
+          const g = d[i + 1];
+          const b = d[i + 2];
+          if (r >= 180 && r - g >= 20 && g - b >= 10 && b >= 90 && r - b <= 110) continue;
+          const dr = r - hr;
+          const dg = g - hg;
+          const db = b - hb;
+          if (dr * dr + dg * dg + db * db <= loose2) {
+            cnt++;
+            if (cnt >= 2) break;
+          }
+        }
+        if (cnt >= 2) {
+          topPx = y;
+          break;
+        }
+      }
+      topPx = Math.max(minY, topPx - Math.max(1, Math.round(bh * 0.01)));
+    }
     // 身体宽度（颈部以下）：全身取景按身体宽度拟合，宽帽/头饰不参与，
     // 允许装饰超出画面左右边界而人物本体完整入框。
     const bodyStart = outNeck >= 0
