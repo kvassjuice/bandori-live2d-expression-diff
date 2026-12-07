@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.3
+// @version      3.16.4
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -968,7 +968,10 @@
     // 颈线不可用时回退头高带（头顶+22% 身高），避免 headH=0 使取景几何平均失效
     const headH = Math.max(0, (outNeck >= 0 ? outNeck : headEnd) - topRow) * ky;
     return {
-      top: topRow * ky,
+      // 取景顶部一律锚定全轮廓顶（真实最高像素）：发色检测只用于头宽/头高，
+      // 绝不能让它决定截取上边界——亮色/渐变发顶被漏检时就会把头顶整片裁掉。
+      // 帽子等装饰随之入框属正常（宁可多留，不允许头顶缺失）
+      top: Math.min(topRow, minY) * ky,
       bottom: maxY * ky,
       left: minX * kx,
       right: maxX * kx,
@@ -1582,7 +1585,8 @@
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
       const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, composeRatioValue());
-      previewSSApply(app, view, fd0 ? fd0.dw : 0);
+      // 传入"等效目标像素宽"=画布宽×局部放大率，自定义模式截取范围小也能正确提升分辨率
+      previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
@@ -1652,7 +1656,9 @@
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
         try {
           const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, mode, ratio);
-          const sEst = fd0 ? fd0.dw / vw0 : 1;
+          // 放大率=输出像素/源像素：自定义模式只截取局部源区域，必须按局部放大率
+          // 提升渲染分辨率，否则截取范围越小越糊（与头像/半身同等清晰）
+          const sEst = fd0 ? fd0.dw / Math.max(1, fd0.sw) : 1;
           if (sEst > 1.05 && sEst < 64 && vw0 < 768) {
             // resize 参数是逻辑尺寸（autoDensity 与否都适用），必须用 screen 尺寸而非 clientWidth
             const scr = app.screen || renderer.screen || null;
