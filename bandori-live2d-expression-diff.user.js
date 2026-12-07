@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.29.0
+// @version      3.30.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -700,30 +700,38 @@
     const winL = Math.max(minX, Math.floor(bboxCx0 - halfWin));
     const winR = Math.min(maxX, Math.ceil(bboxCx0 + halfWin));
     const minFaceW = Math.max(4, Math.round(bh * 0.03));
+    // 每行同时记录「全部肤色像素的左右边界」与「最长连续肤色段」：
+    // 脸宽用左边界→右边界（眼睛会把一行肤色分成两段，只取最长段会只剩半张脸）；
+    // 启段/断点用最长连续段，避免远处零散肤色（抬手/袖口）把脸框撑大。
     let runStart = -1;
     let lastSkin = -1;
     let gap = 0;
     for (let y = minY; y <= faceScanEnd; y++) {
-      let cnt = 0;
-      let l = sw;
-      let r = -1;
+      let allL = -1;
+      let allR = -1;
+      let bestW = 0;
+      let curL = -1;
       const base = y * sw;
       for (let x = winL; x <= winR; x++) {
         const i = (base + x) * 4;
-        if (d[i + 3] <= 16) continue;
-        if (!isSkin(d[i], d[i + 1], d[i + 2])) continue;
-        cnt++;
-        if (x < l) l = x;
-        if (x > r) r = x;
+        if (d[i + 3] > 16 && isSkin(d[i], d[i + 1], d[i + 2])) {
+          if (allL < 0) allL = x;
+          allR = x;
+          if (curL < 0) curL = x;
+        } else if (curL >= 0) {
+          bestW = Math.max(bestW, x - curL);
+          curL = -1;
+        }
       }
-      skinCnt[y] = cnt;
-      if (r >= l) {
-        skinL[y] = l;
-        skinR[y] = r;
+      if (curL >= 0) bestW = Math.max(bestW, winR + 1 - curL);
+      if (allL >= 0) {
+        skinCnt[y] = bestW;
+        skinL[y] = allL;
+        skinR[y] = allR;
       }
-      if (cnt >= 2) {
+      if (bestW >= 2) {
         if (runStart < 0) {
-          if (cnt < minFaceW) continue; // 帽檐/阴影的零散肤色不启段
+          if (bestW < minFaceW) continue; // 帽檐/阴影的零散肤色不启段
           runStart = y;
         }
         lastSkin = y;
@@ -736,22 +744,40 @@
     if (runStart >= 0 && lastSkin - runStart >= 3) {
       // 脸高上限 35% 身高：防止低领/露肩角色把胸口肤色并进脸框
       const faceHMax = Math.max(6, Math.round(bh * 0.35));
-      const chin = Math.min(lastSkin, runStart + faceHMax);
+      let chin = Math.min(lastSkin, runStart + faceHMax);
+      // 脸宽只用上半张脸（额头→眼睛）估计：下巴附近可能被抬手、衣领、颈饰干扰
+      const upperEnd = Math.min(chin, runStart + Math.max(2, Math.round((chin - runStart) * 0.55)));
       const ls = [];
       const rs = [];
-      for (let y = runStart; y <= chin; y++) {
+      for (let y = runStart; y <= upperEnd; y++) {
         if (skinR[y] >= 0) {
           ls.push(skinL[y]);
           rs.push(skinR[y]);
         }
       }
+      if (ls.length < 4) {
+        ls.length = 0;
+        rs.length = 0;
+        for (let y = runStart; y <= chin; y++) {
+          if (skinR[y] >= 0) {
+            ls.push(skinL[y]);
+            rs.push(skinR[y]);
+          }
+        }
+      }
       if (ls.length >= 4) {
         ls.sort((a, b) => a - b);
         rs.sort((a, b) => a - b);
+        const medL = ls[Math.floor(ls.length / 2)];
+        const medR = rs[Math.floor(rs.length / 2)];
+        // 脸高不可能超过脸宽太多。抬手/露肩时手或胸口肤色可能和脸连成一段，
+        // 把下巴一路拉到胸腹（实测会得到 50%+ 的头像比例），这里按脸宽封顶。
+        const fw = Math.max(1, medR - medL + 1);
+        chin = Math.min(chin, runStart + Math.max(4, Math.round(fw * 1.7)));
         fTop = runStart;
         fBot = chin;
-        fL = ls[Math.floor(ls.length / 2)];
-        fR = rs[Math.floor(rs.length / 2)];
+        fL = medL;
+        fR = medR;
       }
     }
     if (fBot <= fTop || fR <= fL) {
@@ -764,15 +790,20 @@
     if (fBot > fTop) {
       const fh = fBot - fTop;
       const fw = fR - fL;
-      // 发色采样：脸上方刘海带（主）+ 脸下缘两侧（辅）。
-      // 帽子通常盖在刘海上方或垂在脸侧，单看任意一处都可能采到帽檐；
-      // 紧贴额头上方的一带是可见刘海，权重最高。
-      const pad = Math.max(3, Math.min(Math.round(fw * 0.35), Math.max(4, Math.round(bh * 0.03))));
+      // 发色采样：脸侧带（主）+ 脸上方刘海带（辅）。
+      // 帽子只会出现在脸的上方/外圈，发丝则必然贴着两颊与太阳穴向下延伸；
+      // 因此「脸侧覆盖行数」是区分头发与帽子的决定性判据——
+      // 帽色哪怕像素再多、刘海带里全是帽檐，也不能被当成发色。
+      // 左右两侧分别计数：抬手时的白色袖口/单侧飘带只覆盖一侧，
+      // 双侧都出现的颜色才可能是头发，避免白色配饰抢走主色。
+      const pad = Math.max(3, Math.min(Math.round(fw * 0.4), Math.max(4, Math.round(bh * 0.03))));
       const crownY0 = Math.max(minY, fTop - Math.round(fh * 0.5));
       const crownY1 = Math.min(maxY, fTop + 1);
-      const sideY0 = Math.max(fTop + 1, fBot - Math.max(4, Math.round(fh * 0.3)));
+      // 侧带取脸上 3/4（避开下巴处的衣领），并向上多带 0.15 脸高覆盖太阳穴发丝
+      const sideY0 = Math.max(minY, fTop - Math.round(fh * 0.15));
+      const sideY1 = Math.min(maxY, fBot - Math.round(fh * 0.25));
       const hist = new Map();
-      const addPx = (x, y, wgt) => {
+      const addPx = (x, y, wgt, side) => {
         const i = (y * sw + x) * 4;
         if (d[i + 3] <= 16) return;
         if (isSkin(d[i], d[i + 1], d[i + 2])) return;
@@ -784,21 +815,38 @@
             cur.rows += wgt;
             cur.last = y;
           }
+          if (side && cur.lastSide !== y) {
+            cur.sideRows += wgt;
+            if (side < 0) cur.sideL += wgt;
+            else cur.sideR += wgt;
+            cur.lastSide = y;
+          }
         } else {
-          hist.set(key, { n: wgt, rows: wgt, last: y, r: d[i], g: d[i + 1], b: d[i + 2] });
+          hist.set(key, {
+            n: wgt,
+            rows: wgt,
+            last: y,
+            sideRows: side ? wgt : 0,
+            sideL: side < 0 ? wgt : 0,
+            sideR: side > 0 ? wgt : 0,
+            lastSide: side ? y : -1,
+            r: d[i],
+            g: d[i + 1],
+            b: d[i + 2],
+          });
         }
       };
       const cxa = Math.max(minX, Math.round(fL + fw * 0.12));
       const cxb = Math.min(maxX, Math.round(fR - fw * 0.12));
       for (let y = crownY0; y <= crownY1; y++) {
-        for (let x = cxa; x <= cxb; x++) addPx(x, y, 1);
+        for (let x = cxa; x <= cxb; x++) addPx(x, y, 1, 0);
       }
-      for (let y = sideY0; y <= Math.min(fBot, maxY); y++) {
-        for (let x = Math.max(minX, fL - pad); x <= Math.max(minX, fL - 2); x++) addPx(x, y, 0.4);
-        for (let x = Math.min(maxX, fR + 2); x <= Math.min(maxX, fR + pad); x++) addPx(x, y, 0.4);
+      for (let y = sideY0; y <= sideY1; y++) {
+        for (let x = Math.max(minX, fL - pad); x <= Math.max(minX, fL - 2); x++) addPx(x, y, 1, -1);
+        for (let x = Math.min(maxX, fR + 2); x <= Math.min(maxX, fR + pad); x++) addPx(x, y, 1, 1);
       }
       // 发色有明暗渐层，会碎成多个 4bit 色桶；先按色距合并成簇，再按
-      // 「覆盖行数 + 像素数」选主色。否则最均匀的帽子色会靠单桶票数赢过碎发色。
+      // 「双侧脸侧覆盖（决定性）+ 总覆盖行数 + 像素数」选主色。
       const entries = Array.from(hist.values()).sort((a, b) => b.n - a.n);
       const clusters = [];
       for (const e of entries) {
@@ -821,54 +869,137 @@
           hit.b = (hit.b * hit.n + e.b * e.n) / tot;
           hit.n = tot;
           hit.rows += e.rows;
+          hit.sideRows += e.sideRows;
+          hit.sideL += e.sideL;
+          hit.sideR += e.sideR;
         } else {
-          clusters.push({ r: e.r, g: e.g, b: e.b, n: e.n, rows: e.rows });
+          clusters.push({
+            r: e.r,
+            g: e.g,
+            b: e.b,
+            n: e.n,
+            rows: e.rows,
+            sideRows: e.sideRows,
+            sideL: e.sideL,
+            sideR: e.sideR,
+          });
         }
       }
-      clusters.sort((a, b) => b.rows * 3 + b.n - (a.rows * 3 + a.n));
-      if (clusters.length && clusters[0].n >= 8) hairColor = [clusters[0].r, clusters[0].g, clusters[0].b];
+      const hairScore = (c) => Math.min(c.sideL, c.sideR) * 8 + (c.sideL + c.sideR) + c.rows * 0.5 + c.n / 80;
+      clusters.sort((a, b) => hairScore(b) - hairScore(a));
+      if (clusters.length && clusters[0].n >= 8 && (Math.min(clusters[0].sideL, clusters[0].sideR) >= 2 || clusters[0].rows >= 6)) {
+        hairColor = [clusters[0].r, clusters[0].g, clusters[0].b];
+      }
     }
+
+    // 色相/饱和度：彩色头发用它排除同明度的白色珠链、花朵与异色飘带
+    const rgbHue = (r, g, b) => {
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      const d = mx - mn;
+      if (d <= 0) return 0;
+      let h;
+      if (mx === r) h = ((g - b) / d) % 6;
+      else if (mx === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+      return h < 0 ? h + 360 : h;
+    };
+    const hueDist = (a, b) => {
+      let d = Math.abs(a - b) % 360;
+      if (d > 180) d = 360 - d;
+      return d;
+    };
 
     // ---- 3) 头发掩膜：与发色相近、非肤色；最上行即真实发顶 ----
     let hairTop = -1;
     let hairTrusted = false;
+    let hairDbg = null;
     const hairSpan = new Int16Array(sw);
+    const hairRun = new Int16Array(sw);
     const hairL = new Int16Array(sw).fill(-1);
     const hairR = new Int16Array(sw).fill(-1);
     if (hairColor && fBot > fTop) {
       const [hr, hg, hb] = hairColor;
-      const thr2 = 80 * 80;
+      // 色距阈值不能太宽：浅色头发的主色与紫色飘带/花饰在 RGB 上的欧氏距离
+      // 可能只有 ~80（绿通道差异被其余通道抵消），会把帽子饰品当成头发。
+      // 68 能排除绝大多数异色饰品，同时保留头发的明暗渐层。
+      const thr2 = 68 * 68;
+      // 彩色头发（饱和度足够）再叠加色相判据：白色珠链/花朵虽然明度接近浅发，
+      // 但色相完全不同；纯白/灰发（低饱和）跳过色相判据，避免误伤。
+      const hairMx = Math.max(hr, hg, hb);
+      const hairSat = hairMx > 0 ? (hairMx - Math.min(hr, hg, hb)) / hairMx : 0;
+      const useHue = hairSat >= 0.08;
+      const hairHue = rgbHue(hr, hg, hb);
+      // 每行记录两个量：
+      //   hairSpan = 最左→最右的覆盖宽度（含左右两侧发束，供头宽/侧发判据）；
+      //   hairRun  = 最长连续段宽度（过滤帽檐高光/描边等孤立点，供发顶判定）。
       for (let y = minY; y <= fBot; y++) {
         const base = y * sw;
-        let l = -1;
-        let r = -1;
+        let minL = -1;
+        let maxR = -1;
+        let bestW = 0;
+        let curL = -1;
         for (let x = minX; x <= maxX; x++) {
           const i = (base + x) * 4;
-          if (d[i + 3] <= 16) continue;
-          if (isSkin(d[i], d[i + 1], d[i + 2])) continue;
-          const dr = d[i] - hr;
-          const dg = d[i + 1] - hg;
-          const db = d[i + 2] - hb;
-          if (dr * dr + dg * dg + db * db > thr2) continue;
-          if (l < 0) l = x;
-          r = x;
+          let hit = false;
+          if (d[i + 3] > 16 && !isSkin(d[i], d[i + 1], d[i + 2])) {
+            const dr = d[i] - hr;
+            const dg = d[i + 1] - hg;
+            const db = d[i + 2] - hb;
+            if (dr * dr + dg * dg + db * db <= thr2) {
+              if (!useHue) {
+                hit = true;
+              } else {
+                const pr = d[i];
+                const pg = d[i + 1];
+                const pb = d[i + 2];
+                const pmx = Math.max(pr, pg, pb);
+                const psat = pmx > 0 ? (pmx - Math.min(pr, pg, pb)) / pmx : 0;
+                hit = psat >= 0.06 && hueDist(rgbHue(pr, pg, pb), hairHue) <= 40;
+              }
+            }
+          }
+          if (hit) {
+            if (minL < 0) minL = x;
+            maxR = x;
+            if (curL < 0) curL = x;
+          } else if (curL >= 0) {
+            bestW = Math.max(bestW, x - curL);
+            curL = -1;
+          }
         }
-        if (l >= 0) {
-          hairL[y] = l;
-          hairR[y] = r;
-          hairSpan[y] = r - l + 1;
+        if (curL >= 0) bestW = Math.max(bestW, maxX + 1 - curL);
+        if (minL >= 0) {
+          hairL[y] = minL;
+          hairR[y] = maxR;
+          hairSpan[y] = maxR - minL + 1;
+          hairRun[y] = bestW;
         }
       }
+      const faceW2 = Math.max(1, fR - fL + 1);
+      const faceH2 = Math.max(1, fBot - fTop);
+      const minHairW = Math.max(3, Math.round(faceW2 * 0.06));
+      // 顶行必须能向下接上真正的发团（12% 脸高内出现足够宽的掩膜），
+      // 过滤帽檐高光、抗锯齿产生的孤立浅色点；呆毛等细发丝仍会被保留。
       for (let y = minY; y <= fBot - 2; y++) {
-        if (hairSpan[y] >= 2 && hairSpan[y + 1] >= 2) {
+        if (hairRun[y] < minHairW || hairRun[y + 1] < minHairW) continue;
+        const chkEnd = Math.min(fBot - 1, y + Math.max(2, Math.round(faceH2 * 0.12)));
+        let mass = false;
+        for (let yy = y; yy <= chkEnd; yy++) {
+          if (hairSpan[yy] >= Math.max(4, Math.round(faceW2 * 0.25))) {
+            mass = true;
+            break;
+          }
+        }
+        if (mass) {
           hairTop = y;
           break;
         }
       }
       // 可信判据：发色掩膜必须出现在脸的上方并贴住额头（刘海），
-      // 或沿脸两侧连续向下延伸（侧发）；帽子/发饰不会同时满足这两点。
+      // 或沿脸两侧同时连续向下延伸（侧发）；帽子/单侧配饰不会同时满足这两点。
       if (hairTop >= 0 && hairTop < fTop) {
-        const faceW2 = Math.max(1, fR - fL + 1);
         let touch = 0;
         for (let y = Math.max(minY, fTop - 4); y <= fTop; y++) {
           if (hairL[y] >= 0 && hairR[y] >= 0) {
@@ -876,31 +1007,39 @@
             if (overlap >= faceW2 * 0.3) touch++;
           }
         }
-        let sideHits = 0;
+        let sideL = 0;
+        let sideR = 0;
         let rows = 0;
         for (let y = fTop + 1; y < fBot; y++) {
           rows++;
-          if ((hairL[y] >= 0 && hairL[y] <= fL - 1) || (hairR[y] >= fR + 1)) sideHits++;
+          if (hairL[y] >= 0 && hairL[y] <= fL - 1) sideL++;
+          if (hairR[y] >= 0 && hairR[y] >= fR + 1) sideR++;
         }
-        hairTrusted = touch >= 2 || (rows > 0 && sideHits / rows >= 0.35);
+        hairTrusted = touch >= 2 || (rows > 0 && sideL / rows >= 0.25 && sideR / rows >= 0.25);
+        hairDbg = { touch, sideL, sideR, rows, topRun: hairTop >= 0 ? hairRun[hairTop] : 0 };
       }
     }
-    // 顶部锚点只取真实发顶；不可信时回退轮廓顶（宁可多留，绝不裁掉头发）。
-    // 再向上留 1% 真实身高，兜住最高处的浅色发丝/高光。
-    const topSample = hairTrusted && hairTop >= 0 ? hairTop : minY;
+    // 顶部锚点只取真实发顶；不可信时按脸框估计发顶（刘海通常高出眼睛约
+    // 0.6 脸高），并把「掩膜顶」限制在估计值以下——既不会因为帽子颜色混入
+    // 而锚到帽顶，也不会像旧逻辑那样直接回退轮廓顶，把整顶帽子留在画框内。
+    const estHairTop = fBot > fTop ? fTop - Math.round((fBot - fTop) * 0.6) : minY;
+    let topSample = minY;
+    if (hairTrusted && hairTop >= 0) topSample = hairTop;
+    else if (fBot > fTop) topSample = Math.max(minY, hairTop >= 0 ? Math.max(estHairTop, hairTop) : estHairTop);
     const personH = Math.max(1, maxY - topSample + 1);
     const topRow = Math.max(minY, topSample - Math.max(1, Math.round(personH * 0.01)));
 
     // ---- 4) 肩线 / 标准比例（全部相对发顶→脚底的真实身高） ----
     const headHairS = fBot > topRow ? fBot - topRow : 0;
-    let avatarPct = 23;
-    let halfPct = 31;
+    let avatarPct = 22;
+    let halfPct = 33;
     let headH = 0;
     if (headHairS >= 4) {
-      // 下巴以下 0.30 头高 ≈ 衣领/肩线（头像）；0.72 头高 ≈ 肩线下方半头（胸像）。
-      // 比例全部相对发顶→脚底的真实身高，帽子不参与，身体不会被帽子挤掉。
-      const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.3));
-      const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.72));
+      // 头像 = 发顶到下巴再带 0.08 头高（约 22% 全身高）；
+      // 胸像 = 下巴下方 0.62 头高，到胸口（约 33%）。比例全部相对
+      // 发顶→脚底的真实身高，帽子不参与，身体不会被帽子挤掉。
+      const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
+      const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
       avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 10, 55);
       halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 6, 88);
       headH = headHairS * ky;
@@ -962,6 +1101,7 @@
       headH,
       headCx: headCx * kx,
       trusted: hairTrusted,
+      dbg: { hairTop, hairTrusted, fTop, fBot, hairColor, minY, maxY, topRow, minX, maxX, fL, fR, hairDbg },
       sample: {
         sw,
         kx,
@@ -980,8 +1120,8 @@
   // 发顶→脚底全身高的百分比。头像/胸像的标准值由当前模型肩膀行与胸腹交界
   // 自动得出；点选模式时滑条重置为该模式的标准值，不记忆上一次拖动的数值。
   const TOP_MARGIN = 0.005;
-  let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
-  const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
+  let composeMode = 'half'; // 'avatar' | 'half' | 'halfbody' | 'full'
+  const COMPOSE_RATIO_STD = { avatar: 22, half: 33, halfbody: 50, full: 100 };
   let composeRatioState = COMPOSE_RATIO_STD.half;
   let ratioUserSet = false;
   let lastSil = null;
@@ -1080,7 +1220,9 @@
 
   // 在模型稳定（未播放动作）时建立当前模型的构图基准。
   // 预览、单模型批量、选角色批量在开始前都会调用一次，保证整批图片大小一致。
-  function primeComposeRef(state) {
+  // 换装/重载后最初几帧可能仍是半成品（发色未就绪、部件渐入），
+  // 因此最多重试 4 次，优先等到「发顶可信」的帧再锁定基准。
+  async function primeComposeRef(state) {
     if (!state) return;
     const key = state.selectedModel || '';
     if (!key) return;
@@ -1090,19 +1232,29 @@
     if (!view) return;
     readTfState(state);
     const fit = fitModelsToStage(app, state);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     let ref = null;
     try {
-      forceRender(app);
-      let sil = measureHeadRect(view);
-      if (sil && sil.trusted) {
-        ref = { sil, vw: view.width, vh: view.height };
-      } else {
-        ref = measureAtHigherRes(app, view);
-        if (ref && !ref.sil.trusted) ref = null;
+      for (let attempt = 0; attempt < 4 && !ref; attempt++) {
+        if (attempt) await sleep(180);
+        forceRender(app);
+        const sil = measureHeadRect(view);
+        if (sil && sil.trusted) {
+          ref = { sil, vw: view.width, vh: view.height };
+          break;
+        }
+        const hi = measureAtHigherRes(app, view);
+        if (hi && hi.sil.trusted) {
+          ref = hi;
+          break;
+        }
       }
-      if (!ref && sil) {
-        // 极少数模型测不到可信发顶：仍用当前帧建立基准，保证批内一致
-        ref = { sil, vw: view.width, vh: view.height };
+      if (!ref) {
+        // 极少数模型测不到可信发顶：用当前帧（已按脸框估计发顶）建立基准，
+        // 保证批内一致；不再直接采用帽顶作为锚点。
+        forceRender(app);
+        const sil = measureHeadRect(view);
+        if (sil) ref = { sil, vw: view.width, vh: view.height };
       }
     } finally {
       if (fit) {
@@ -1116,7 +1268,7 @@
   // 当前模型下该模式的标准比例
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
-    if (mode === 'custom') return composeRatioState;
+    if (mode === 'halfbody') return 50;
     const s = sil || lastSil;
     if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
       return mode === 'avatar' ? s.avatarRatio : s.halfRatio;
@@ -1126,7 +1278,6 @@
 
   // 当前实际使用的比例：用户手动拖过则用滑条值，否则用当前模型的标准值
   function currentRatioFor(sil) {
-    if (composeMode === 'custom') return composeRatioState;
     if (ratioUserSet) return composeRatioState;
     return presetRatioForMode(composeMode, sil);
   }
@@ -1221,7 +1372,7 @@
   }
 
   // 统一生成一帧的绘制参数：所有模式共用同一套按身高比例截取算法。
-  // ratio = 可见身高占发顶→脚底全身高的百分比；full 默认 100%，custom 用滑条值。
+  // ratio = 可见身高占发顶→脚底全身高的百分比；半身像固定 50%，全身 100%。
   function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio, tf) {
     if (!view || vw <= 0 || vh <= 0) return null;
     if (!ui.optZoom || !ui.optZoom.checked) {
@@ -1511,8 +1662,7 @@
       });
     }
     if (ui.composeRatio) {
-      // 非自定义模式：显示当前模型的标准比例（未手动拖动时）；
-      // 手动拖动后显示用户值；自定义模式始终显示当前滑条值
+      // 未手动拖动时：显示当前模式的标准比例；拖动后显示用户值
       const r = currentRatioFor(lastSil);
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
       // 全身像同样允许拖动比例（往下拖按身高比例截取，100% 即完整人物）
@@ -1581,8 +1731,7 @@
         }
         // 拖动比例条时放大倍率会持续变大：同步抬高渲染分辨率，
         // 否则一直沿用第一次的 bump 倍率，画面会越拖越糊
-        const sEstNow = dwPx > 0 ? dwPx / Math.max(1, view.width || 400) : 1;
-        const wantRes = pvSS.origRes * Math.min(Math.max(1, sEstNow), 4, 2048 / pvSS.lw);
+        const wantRes = Math.max(pvSS.origRes, Math.min(dwPx, 2048) / pvSS.lw);
         if (wantRes > renderer.resolution * 1.15) {
           ssInFlight = 1;
           try {
@@ -1603,7 +1752,9 @@
         return; // 已处于放大状态且倍率足够，不重复 resize
       }
       const baseW = view.width || 400;
-      if (baseW >= 768) return; // 画布已是高清 backing（HiDPI），再放大反而破坏渲染对齐，无需 bump
+      // HiDPI 画布同样继续超采样：预览框也是按输出像素放大绘制的，
+      // 否则 22% 头像在 1024 预览画布上会被低分辨率源图拉糊。
+      if (baseW >= 2048) return;
       if (Date.now() < pvSSCooldownUntil) return; // 失配冷却期
       const sEst = dwPx > 0 ? dwPx / baseW : 1;
       if (!(sEst > 1.05 && sEst < 64)) return;
@@ -1611,8 +1762,8 @@
       const lw = Math.max(1, Math.round(Number(scr && scr.width) || baseW / Math.max(1e-6, origRes)));
       const lh = Math.max(1, Math.round(Number(scr && scr.height) || (view.height || 400) / Math.max(1e-6, origRes)));
       const vw0 = baseW;
-      const wantPx = Math.min(vw0 * sEst, vw0 * 4, 2048 * (vw0 / lw));
-      const res2 = origRes * Math.max(1, wantPx / vw0);
+      const wantPx = Math.min(vw0 * sEst, 2048);
+      const res2 = Math.max(origRes, wantPx / lw);
       if (res2 <= origRes * 1.05) return;
       ssInFlight = 1;
       try {
@@ -1777,7 +1928,7 @@
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
       const fd0 = buildFrameDraw(view, vw0, vh0, refSil, W, H, composeMode, currentRatioFor(refSil));
-      // 传入"等效目标像素宽"=画布宽×局部放大率，自定义模式截取范围小也能正确提升分辨率
+      // 传入"等效目标像素宽"=画布宽×局部放大率，局部小范围取景也能正确提升分辨率
       if (!ratioActive) previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
       const vh = view.height || 400;
@@ -1843,8 +1994,8 @@
       const drawSil = pvSmoothSil || sil;
       const draw = renderPreviewViewfinder(ctx, view, vw, vh, drawSil, W, H, composeMode, pvSmoothRatio, state.backgroundColor, pvTf);
       if (!draw) return centerText('无法测量构图');
-      // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
-      if (composeMode !== 'custom' && !ratioUserSet) {
+      // 非用户拖动时滑条跟随当前模型的标准值（换模型自动更新）
+      if (!ratioUserSet) {
         const cur = currentRatioFor(refSil);
         if (ui.composeRatio && document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(cur);
         if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(cur)}%`;
@@ -1914,7 +2065,7 @@
         setComposeRef(modelKey, sil, vw0, vh0, true);
       }
       let refSil = composeRef ? composeRefSil(vw0, vh0) : sil;
-      // 切换模型/服装：非自定义模式重置为新模型的标准值，批量生成逐模型自适应
+      // 切换模型/服装：用户未拖动过滑块时重置为新模型的标准值，批量生成逐模型自适应
       if (modelKey && modelKey !== lastPresetModel) {
         lastPresetModel = modelKey;
         ratioUserSet = false;
@@ -1926,18 +2077,22 @@
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
         try {
           const fd0 = buildFrameDraw(view, vw0, vh0, refSil, W, H, mode, ratio);
-          // 放大率=输出像素/源像素：自定义模式只截取局部源区域，必须按局部放大率
-          // 提升渲染分辨率，否则截取范围越小越糊（与头像/半身同等清晰）
+          // 放大率=输出像素/源像素：局部取景只截取源画面的一小块，必须按局部放大率
+          // 提升渲染分辨率，否则截取范围越小越糊（与头像/半身同等清晰）。
+          // HiDPI 屏的画布 backing 虽然已大于 768px，但头像/胸像取景仍需按输出像素
+          // 继续超采样，否则 22% 头像会把一百多像素的源区域硬拉大到 400px 发糊。
           const sEst = fd0 ? fd0.dw / Math.max(1, fd0.sw) : 1;
-          if (sEst > 1.05 && sEst < 64 && vw0 < 768) {
+          if (sEst > 1.05 && sEst < 64 && vw0 < 4096) {
             // resize 参数是逻辑尺寸（autoDensity 与否都适用），必须用 screen 尺寸而非 clientWidth
             const scr = app.screen || renderer.screen || null;
             const lw = Math.max(1, Math.round(Number(scr && scr.width) || vw0 / Math.max(1e-6, renderer.resolution)));
             const lh = Math.max(1, Math.round(Number(scr && scr.height) || vh0 / Math.max(1e-6, renderer.resolution)));
             if (lw > 0 && lh > 0) {
               const origRes = renderer.resolution;
-              const wantPx = Math.min(vw0 * sEst, vw0 * 4, 2048 * (vw0 / lw));
-              const res2 = origRes * Math.max(1, wantPx / vw0);
+              // 目标像素 = 实际需要的源像素，上限 4096px（GPU 安全范围），
+              // 让 400/1000px 导出尽量一比一取自渲染画布，而不是放大低分辨率截图。
+              const wantPx = Math.min(vw0 * sEst, 4096);
+              const res2 = Math.max(origRes, wantPx / lw);
               if (res2 > origRes * 1.05) {
                 ssInFlight = 1;
                 restoreSS = () => {
@@ -2939,7 +3094,7 @@
         forceRender(state.handle.getApp && state.handle.getApp());
       }
       // 批量开始前用稳定姿势建立构图基准，保证整批图片大小一致
-      primeComposeRef(state);
+      await primeComposeRef(state);
 
       zip = zipOk ? new window.JSZip() : null;
       const usedNames = new Set();
@@ -4179,7 +4334,7 @@
               await workerSleep(500);
               forceRender(app);
               // 每套服装加载完成后用稳定姿势建立构图基准，整批同款尺寸一致
-              primeComposeRef(state);
+              await primeComposeRef(state);
               const tasks = [];
               if (mode === 'full' || !state.expressions.length) {
                 tasks.push(...buildFullTasks(state));
@@ -4720,10 +4875,10 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头宽约占画面 60%，截到胸口；比例条按真实身高微调">头像</button>
-              <button type="button" data-mode="half" class="on" title="默认：头宽约占画面 55%，截到腰胯；比例条按真实身高微调">胸像</button>
-              <button type="button" data-mode="full" title="完整人物，身高约占 97%；比例条往下拖动可裁剪">全身像</button>
-              <button type="button" data-mode="custom" title="按头顶→脚底比例截取">自定义</button>
+              <button type="button" data-mode="avatar" title="头部特写：发顶到下巴，约 22% 全身高；帽子可超出画框">头像</button>
+              <button type="button" data-mode="half" class="on" title="胸像：发顶到胸口，约 33% 全身高；帽子可超出画框">胸像</button>
+              <button type="button" data-mode="halfbody" title="半身像：发顶到腰胯，固定 50% 截取比例；可用滑块微调">半身像</button>
+              <button type="button" data-mode="full" title="全身像：完整人物，100% 截取；滑块往下拖可裁剪">全身像</button>
             </div>
             <label class="compose-range" title="可见身高占全身高（头顶→脚底）的百分比；默认位置即标准取景">
               <span>截取比例 <b id="composeRatioVal">50%</b></span>
@@ -4888,7 +5043,7 @@
     if (typeof prefs.plain === 'boolean') ui.optPlain.checked = prefs.plain;
     if (typeof prefs.zoom === 'boolean') ui.optZoom.checked = prefs.zoom;
     if (typeof prefs.autoRetry === 'boolean') ui.optAutoRetry.checked = prefs.autoRetry;
-    if (['avatar', 'half', 'full', 'custom'].includes(prefs.composeMode)) composeMode = prefs.composeMode;
+    if (['avatar', 'half', 'halfbody', 'full'].includes(prefs.composeMode)) composeMode = prefs.composeMode;
     if (typeof prefs.mirrorH === 'boolean') ui.mirrorH.checked = prefs.mirrorH;
     if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
     if (prefs.outW) ui.optOutW.value = prefs.outW;
@@ -5996,7 +6151,7 @@
     // 实时预览循环：面板展开期间逐帧同步站点画面与构图参数变化
     startPreviewLoop();
     // 站点「变换」面板（X/Y/缩放）变化时即时刷新构图预览：
-    // 插件不再提供自己的 XY/缩放控件，但预览需要反映站点当前视图（主要影响自定义模式）。
+    // 插件不再提供自己的 XY/缩放控件，但预览需要反映站点当前视图（主要影响局部取景）。
     const inSiteTransform = (el) => {
       let n = el;
       for (let i = 0; i < 5 && n; i++, n = n.parentElement) {
