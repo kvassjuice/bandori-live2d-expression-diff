@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.14.1
-// @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、按范围下载、ZIP 打包、失败自动重试；头像/半身/全身/自定义构图（真实物理比例裁剪条可微调，头顶以头发为准，不受帽子耳饰影响），构图预览实时高清、导出超采样清晰不发糊，支持镜像与自定义尺寸，后台标签页持续生成。
+// @version      3.15.0
+// @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、按范围下载、ZIP 打包、失败自动重试；头像/半身/全身/自定义构图（真实物理比例裁剪条可微调；裁剪顶部严格以真实发顶为基准，帽子/头饰/头盔顶不作为参考且发顶永远完整保留），构图预览实时高清、导出超采样清晰不发糊，支持镜像与自定义尺寸，后台标签页持续生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
@@ -695,10 +695,11 @@
         headCx = (rowL[y] + rowR[y]) / 2;
       }
     }
-    // 发色修正：帽子/耳饰等装饰会拉高头顶、撑宽头宽（宽帽檐还会让颈部收缩误判）。
-    // 取头部区域主色为发色，按每行发色像素的最左~最右跨度重算头顶/头宽/头心/颈线
-    // （发丝跨脸颊两侧连续，跨度仍等于真实头宽；异色装饰被自然排除）。
-    // 仅当与全轮廓偏差超阈值时启用，无装饰角色结果不变。
+    // 发色修正：帽子/发饰/头盔/头纱等装饰一律不得作为头顶基准——装饰顶超出画面上缘
+    // 属正常场景；真实发顶必须完整保留在截图内（最高优先级硬约束，覆盖其余非核心规则）。
+    // 取头部区域主色（排除肤色）为发色，按每行发色像素的最左~最右跨度重算
+    // 头顶/头宽/头心/颈线（发丝跨脸颊两侧连续，跨度仍等于真实头宽；异色装饰被排除）。
+    // 头宽按修正后颈线区间双向校正（偏差 >8% 才替换），无装饰角色结果与旧版一致。
     let topRow = minY;
     let outNeck = neckRow;
     {
@@ -706,11 +707,54 @@
       // 肤色判定（Live2D 皮肤普遍为高明度暖色）：主色统计须排除肤色，
       // 否则大脸/露胸角色会把皮肤当"发色"，头顶被错误下移到额头
       const isSkin = (r, g, b) => r >= 180 && r - g >= 20 && g - b >= 10 && b >= 90 && r - b <= 110;
-      const counts = new Map();
-      let zonePx = 0;
-      for (let y = minY; y <= zoneEnd; y++) {
+      // 发色采样锚点=脸部肤色包围盒外扩：刘海+两侧发丝紧邻脸部必然在区内，
+      // 帽尖/头纱在区上方、衣领在区下方，即使与头发同色也不会赢过主色票数
+      // （圣诞装实测：帽子与衣服同为红色，若按整个头部区域统计主色会被帽+衣联合击败）
+      let skN = 0;
+      let fTop = -1;
+      let fBot = -1;
+      let fL = 1e9;
+      let fR = -1;
+      const faceEnd = Math.min(maxY, minY + Math.round(bh * 0.3));
+      for (let y = minY; y <= faceEnd; y++) {
         const base = y * sw;
         for (let x = minX; x <= maxX; x++) {
+          const i = (base + x) * 4;
+          if (d[i + 3] <= 16) continue;
+          const br = (d[i] >> 4) << 4;
+          const bg = (d[i + 1] >> 4) << 4;
+          const bb = (d[i + 2] >> 4) << 4;
+          if (!isSkin(br, bg, bb)) continue;
+          skN++;
+          if (fTop < 0) fTop = y;
+          fBot = y;
+          if (x < fL) fL = x;
+          if (x > fR) fR = x;
+        }
+      }
+      let sY0 = minY;
+      let sY1 = zoneEnd;
+      let sX0 = minX;
+      let sX1 = maxX;
+      if (skN >= 30 && fBot - fTop >= 4 && fR > fL) {
+        const fh = fBot - fTop;
+        const fw = fR - fL;
+        sY0 = Math.max(0, fTop - Math.round(fh * 0.25));
+        sY1 = Math.min(maxY, fBot + Math.round(fh * 0.05));
+        sX0 = Math.max(0, fL - fw);
+        sX1 = Math.min(sw - 1, fR + fw);
+      }
+      // 候选色聚类：发色有渐层会碎成多个色桶，需按色距合并；
+      // 单一主色不可靠（实测：草帽色票数赢过香澄发色、圣诞白绒边赢过发色），
+      // 改为对前 4 个候选色簇分别跑修正管线，用头形合理性筛掉装饰色：
+      // ①颈线距发顶 6%~28% 身高（真实头高占全身 1/16~1/4）
+      // ②发色行在 [发顶..颈线] 区间连续覆盖 ≥50%（帽子/绒边中段断开）
+      // ③最宽行位于区间下 70%（发穹最宽在脸颊；帽檐/绒边最宽在顶部）
+      const counts = new Map();
+      let zonePx = 0;
+      for (let y = sY0; y <= sY1; y++) {
+        const base = y * sw;
+        for (let x = sX0; x <= sX1; x++) {
           const i = (base + x) * 4;
           if (d[i + 3] <= 16) continue;
           zonePx++;
@@ -722,19 +766,36 @@
           counts.set(key, (counts.get(key) || 0) + 1);
         }
       }
-      let bestKey = -1;
-      let bestN = 0;
-      counts.forEach((n, k) => {
-        if (n > bestN) {
-          bestN = n;
-          bestKey = k;
-        }
-      });
-      if (bestKey >= 0 && zonePx > 0 && bestN >= zonePx * 0.15) {
-        const hr = ((bestKey >> 8) & 15) * 17;
-        const hg = ((bestKey >> 4) & 15) * 17;
-        const hb = (bestKey & 15) * 17;
-        const thr2 = 110 * 110;
+      const clusters = [];
+      Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([key, n]) => {
+          const r = ((key >> 8) & 15) * 17;
+          const g = ((key >> 4) & 15) * 17;
+          const b = (key & 15) * 17;
+          for (const c of clusters) {
+            const dr = c.rs / c.n - r;
+            const dg = c.gs / c.n - g;
+            const db = c.bs / c.n - b;
+            if (dr * dr + dg * dg + db * db <= 70 * 70) {
+              c.rs += r * n;
+              c.gs += g * n;
+              c.bs += b * n;
+              c.n += n;
+              return;
+            }
+          }
+          if (clusters.length < 8) clusters.push({ rs: r * n, gs: g * n, bs: b * n, n });
+        });
+      const candidates = clusters
+        .map((c) => [Math.round(c.rs / c.n), Math.round(c.gs / c.n), Math.round(c.bs / c.n), c.n])
+        .filter((c) => c[3] >= zonePx * 0.03)
+        .sort((a, b) => b[3] - a[3])
+        .slice(0, 6);
+      // 掩膜半径=聚类半径 70：候选色掩膜不得越界吞并相邻色簇
+      // （圣诞红帽与发色距离 81，若沿用旧 110 半径，红帽掩膜会罩住头发而冒充发色候选）
+      const thr2 = 70 * 70;
+      const evalCandidate = (hr, hg, hb) => {
         const hSpan = new Int16Array(sw);
         const hL = new Int16Array(sw).fill(-1);
         const hR = new Int16Array(sw).fill(-1);
@@ -745,6 +806,7 @@
           for (let x = minX; x <= maxX; x++) {
             const i = (base + x) * 4;
             if (d[i + 3] <= 16) continue;
+            if (isSkin(d[i], d[i + 1], d[i + 2])) continue;
             const dr = d[i] - hr;
             const dg = d[i + 1] - hg;
             const db = d[i + 2] - hb;
@@ -766,60 +828,129 @@
             break;
           }
         }
-        if (hTop >= 0) {
-          // 颈线重扫：收缩看发色跨度（装饰行不算），回升看全轮廓（肩部非发色）
-          let rMax = 0;
-          let rRow = hTop;
-          let neck2 = -1;
-          const end2 = Math.min(maxY, hTop + Math.round(bh * 0.5));
-          for (let y = hTop; y <= end2; y++) {
-            const wHair = hSpan[y];
-            if (wHair > rMax) {
-              rMax = wHair;
-              rRow = y;
-              continue;
-            }
-            // 发饰(与发色相近的发箍/蝴蝶结)会在头顶造成"宽→窄"尖峰：
-            // 要求最宽行已位于发顶下方足够距离，且收缩行后一行仍窄才认定颈线
-            if (y > rRow && rRow - hTop >= Math.max(2, Math.round(bh * 0.04)) && wHair <= rMax * 0.85 && hSpan[y + 1] <= rMax * 0.9) {
-              const wFull = Math.max(1, rowWidth(y));
-              let rises = false;
-              const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
-              for (let z = y + 1; z <= riseEnd; z++) {
-                if (rowWidth(z) > wFull * 1.08) {
-                  rises = true;
-                  break;
-                }
+        if (hTop < 0) return null;
+        if (hTop > minY) {
+          // 发丝高光/渐层发梢可能略偏离主发色：用放宽阈值向上补检，
+          // 宁可锚点偏高（装饰顶超出画面属正常）也不允许真实发顶被裁切
+          const loose2 = 120 * 120;
+          const extFloor = Math.max(minY, hTop - Math.max(2, Math.round(bh * 0.03)));
+          for (let y = hTop - 1; y >= extFloor; y--) {
+            const base = y * sw;
+            let cnt = 0;
+            for (let x = minX; x <= maxX; x++) {
+              const i = (base + x) * 4;
+              if (d[i + 3] <= 16) continue;
+              const dr = d[i] - hr;
+              const dg = d[i + 1] - hg;
+              const db = d[i + 2] - hb;
+              if (dr * dr + dg * dg + db * db <= loose2) {
+                cnt++;
+                if (cnt >= 2) break;
               }
-              if (rises) {
-                neck2 = y;
+            }
+            if (cnt < 2) break;
+            hTop = y;
+            if (hSpan[y] < 2) hSpan[y] = cnt;
+          }
+        }
+        // 颈线重扫：收缩看候选色跨度（装饰行不算），回升看全轮廓（肩部非发色）
+        let rMax = 0;
+        let rRow = hTop;
+        let neck2 = -1;
+        const end2 = Math.min(maxY, hTop + Math.round(bh * 0.5));
+        for (let y = hTop; y <= end2; y++) {
+          const wHair = hSpan[y];
+          if (wHair > rMax) {
+            rMax = wHair;
+            rRow = y;
+            continue;
+          }
+          // 发饰(与发色相近的发箍/蝴蝶结)会在头顶造成"宽→窄"尖峰：
+          // 要求最宽行已位于发顶下方足够距离，且收缩行后一行仍窄才认定颈线
+          if (y > rRow && rRow - hTop >= Math.max(2, Math.round(bh * 0.04)) && wHair <= rMax * 0.85 && hSpan[y + 1] <= rMax * 0.9) {
+            const wFull = Math.max(1, rowWidth(y));
+            let rises = false;
+            const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
+            for (let z = y + 1; z <= riseEnd; z++) {
+              if (rowWidth(z) > wFull * 1.08) {
+                rises = true;
                 break;
               }
             }
-          }
-          const bandEnd = neck2 >= 0 ? neck2 : headEnd;
-          let hW = 0;
-          let hCx = (minX + maxX) / 2;
-          for (let y = hTop; y <= bandEnd; y++) {
-            if (hSpan[y] > hW) {
-              hW = hSpan[y];
-              hCx = (hL[y] + hR[y]) / 2;
+            if (rises) {
+              neck2 = y;
+              break;
             }
           }
-          if (hW >= 4 && hTop <= minY + Math.round(bh * 0.25)) {
-            if (hTop > minY && hTop - minY >= Math.max(2, Math.round(bh * 0.05))) topRow = hTop;
-            if (neck2 >= 0 && neck2 > hTop) outNeck = neck2;
-            if (hW <= headW * 0.92) {
-              headW = hW;
-              headCx = hCx;
-            }
+        }
+        const bandEnd = neck2 >= 0 ? neck2 : headEnd;
+        let hW = 0;
+        let hCx = (minX + maxX) / 2;
+        let hWRow = hTop;
+        for (let y = hTop; y <= bandEnd; y++) {
+          if (hSpan[y] > hW) {
+            hW = hSpan[y];
+            hCx = (hL[y] + hR[y]) / 2;
+            hWRow = y;
           }
+        }
+        return { hTop, neck2, hW, hCx, hSpan, hWRow };
+      };
+      // 选择规则：在"邻脸验证通过（或无法验证）"的候选中取票数最高者作为发色——
+      // 发丝必然沿脸颊连续出现，帽子/绒边/同色衣即使票数占优（色并入脸高光）也会被
+      // 脸带断开筛掉；颈线/头宽只在头形形状也合理时才采纳，否则保留全轮廓估计
+      // （长发垂胸会让颈线判得过低，此时发顶基准仍然正确）。
+      let best = null;
+      for (const cand of candidates) {
+        const res = evalCandidate(cand[0], cand[1], cand[2]);
+        if (!res || res.hW < 4 || res.hTop > minY + Math.round(bh * 0.25)) continue;
+        // 邻脸连续性：真实发丝沿脸颊两侧连续存在；帽锥/绒边/同色衣在脸带中断开。
+        // 仅当肤色盒足够高（≥12 行，排除只有脖子/胸口的伪脸盒）时启用
+        if (skN >= 30 && fBot - fTop >= 12) {
+          const a0 = fTop + 2;
+          const a1 = fBot - 2;
+          if (a1 > a0) {
+            let adj = 0;
+            for (let y = a0; y <= a1; y++) if (res.hSpan[y] >= 4) adj++;
+            if (adj / (a1 - a0 + 1) < 0.5) continue;
+            // 发色须贯穿脸带下缘（真实头发垂到下巴）：帽+同色衣只在脸带上缘/下缘出现
+            const t0 = fBot - Math.max(4, Math.round((fBot - fTop) * 0.15));
+            let tail = 0;
+            for (let y = t0; y <= a1; y++) if (res.hSpan[y] >= 4) tail++;
+            if (tail / Math.max(1, a1 - t0 + 1) < 0.5) continue;
+          }
+        }
+        const hh = res.neck2 - res.hTop;
+        let shapeOk = false;
+        if (hh >= Math.max(4, Math.round(bh * 0.06)) && hh <= Math.round(bh * 0.28)) {
+          let cont = 0;
+          const contMin = Math.max(2, res.hW * 0.2);
+          for (let y = res.hTop; y <= res.neck2; y++) if (res.hSpan[y] >= contMin) cont++;
+          if (cont / (hh + 1) >= 0.5 && res.hWRow - res.hTop >= hh * 0.3) shapeOk = true;
+        }
+        // 候选已按票数降序：首个通过邻脸验证者即最优，立即停止（避免多候选全量扫描拖慢预览帧）
+        best = { res, votes: cand[3], shapeOk };
+        break;
+      }
+      if (best) {
+        const res = best.res;
+        // 硬性约束（最高优先级）：顶部基准一律取真实发顶，
+        // 帽子/发饰/头盔/头纱等装饰顶不得作为参考，其超出画面上缘属正常；
+        // 发色检测不可信时回退全轮廓顶（锚点偏高，发顶必然完整在框内）
+        if (res.hTop > minY) topRow = res.hTop;
+        if (best.shapeOk && res.neck2 > res.hTop) outNeck = res.neck2;
+        // 头宽双向校正：发色跨度基于修正后的颈线区间，比全轮廓估计更准
+        // （头盔/发冠会让旧颈线误判提前，导致全轮廓头宽反而偏小）
+        if (best.shapeOk && Math.abs(res.hW - headW) > headW * 0.08) {
+          headW = res.hW;
+          headCx = res.hCx;
         }
       }
     }
     // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
     // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
-    const headH = outNeck >= 0 ? Math.max(0, outNeck - topRow) * ky : 0;
+    // 颈线不可用时回退头高带（头顶+22% 身高），避免 headH=0 使取景几何平均失效
+    const headH = Math.max(0, (outNeck >= 0 ? outNeck : headEnd) - topRow) * ky;
     return {
       top: topRow * ky,
       bottom: maxY * ky,
