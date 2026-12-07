@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.0
+// @version      3.30.1
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1041,7 +1041,15 @@
       const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
       const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
       avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 10, 55);
-      halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 6, 88);
+      // 胸像稳定在 31%~33%：正常头身比（脸高占身高 14%~28%）的模型不要偏离，
+      // 只有过高/过矮等极端比例才保留按脸框算出的值，避免截到腰胯或截断胸口。
+      const halfMeasured = ((halfBottom - topRow) / personH) * 100;
+      const headPctOfBody = headHairS / personH;
+      if (headPctOfBody >= 0.14 && headPctOfBody <= 0.28 && avatarPct <= 28) {
+        halfPct = clamp(halfMeasured, 31, 33);
+      } else {
+        halfPct = clamp(halfMeasured, avatarPct + 6, 88);
+      }
       headH = headHairS * ky;
     } else {
       headH = Math.round(personH * 0.16) * ky;
@@ -1269,10 +1277,11 @@
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
     if (mode === 'halfbody') return 50;
+    // 胸像固定 33%：不同模型头身比差异很大，按测量值走会出现 27%~40% 的
+    // 大幅偏离；固定 33% 更符合「胸像」的统一取景预期，也保证批量一致。
+    if (mode === 'half') return COMPOSE_RATIO_STD.half;
     const s = sil || lastSil;
-    if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
-      return mode === 'avatar' ? s.avatarRatio : s.halfRatio;
-    }
+    if (mode === 'avatar' && s && s.avatarRatio > 0) return s.avatarRatio;
     return COMPOSE_RATIO_STD[mode] || 50;
   }
 
@@ -1683,6 +1692,9 @@
   let pvSmoothSil = null;
   let pvSmoothRatio = null;
   let pvSmoothAt = 0;
+  // 预览绘制节流：输入事件与实时循环可能在同一帧各触发一次，重复 fit/measure
+  // 会让画面出现轻微抖动；12ms 内只画一次。
+  let pvDrawAt = 0;
   // 站点变换（XY/缩放）在预览侧再做一层平滑，避免输入框步进导致画面跳动
   let pvTf = { zoom: 1, offX: 0, offY: 0 };
   let pvTfInit = false;
@@ -1724,11 +1736,17 @@
           pvSSCooldownUntil = Date.now() + 8000;
           return;
         }
-        const need = dwPx > pvSS.origW * 1.05 && dwPx < pvSS.origW * 64;
-        if (!need) {
-          pvSSRestore(); // 取景不再需要放大（如切全身/输出变小）时恢复
+        const needLow = dwPx > pvSS.origW * 0.9;
+        if (!needLow) {
+          // 只有持续 1.2s 不需要放大时才恢复，避免比例在阈值附近来回拖时
+          // 反复 bump/restore，预览画面在「清晰/模糊」之间抽搐
+          if (!pvSS.idleAt) pvSS.idleAt = Date.now();
+          if (Date.now() - pvSS.idleAt > 1200) pvSSRestore();
           return;
         }
+        pvSS.idleAt = 0;
+        // 滞回区：需求不明确时保持当前分辨率，不反复切换
+        if (!(dwPx > pvSS.origW * 1.12)) return;
         // 拖动比例条时放大倍率会持续变大：同步抬高渲染分辨率，
         // 否则一直沿用第一次的 bump 倍率，画面会越拖越糊
         const wantRes = Math.max(pvSS.origRes, Math.min(dwPx, 2048) / pvSS.lw);
@@ -1757,7 +1775,8 @@
       if (baseW >= 2048) return;
       if (Date.now() < pvSSCooldownUntil) return; // 失配冷却期
       const sEst = dwPx > 0 ? dwPx / baseW : 1;
-      if (!(sEst > 1.05 && sEst < 64)) return;
+      // 1.2 倍以上才值得切换分辨率；与上面的保持阈值形成滞回，避免抖动
+      if (!(sEst > 1.2 && sEst < 64)) return;
       const origRes = renderer.resolution;
       const lw = Math.max(1, Math.round(Number(scr && scr.width) || baseW / Math.max(1e-6, origRes)));
       const lh = Math.max(1, Math.round(Number(scr && scr.height) || (view.height || 400) / Math.max(1e-6, origRes)));
@@ -1774,7 +1793,7 @@
           renderer.resize(lw, lh);
           return;
         }
-        pvSS = { renderer, origRes, lw, lh, origW: Math.round(lw * origRes) };
+        pvSS = { renderer, origRes, lw, lh, origW: Math.round(lw * origRes), idleAt: 0 };
         forceRender(app); // WebGL resize 会清空缓冲，立即补渲染一帧再测量
       } finally {
         ssInFlight = 0;
@@ -1869,6 +1888,9 @@
   // 实时构图预览：与截图共用 renderFrameTo（背景 / 镜像 / 取景 / 缩放完全一致）
   function drawComposePreview() {
     if (!ui.composeCanvas) return;
+    const nowGate = performance.now();
+    if (nowGate - pvDrawAt < 12) return;
+    pvDrawAt = nowGate;
     syncComposePreviewSize();
     const { w: W, h: H, cssW } = composePreview;
     const ctx = ui.composeCanvas.getContext('2d');
@@ -1906,7 +1928,7 @@
       forceRender(app);
       // 比例拖动期间：复用最近测量、跳过高开销的超采样切换，保证拖动丝滑
       const nowPv = performance.now();
-      const ratioActive = nowPv - ratioInputAt < 180;
+      const ratioActive = nowPv - ratioInputAt < 320;
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
       if (composeRef && composeRef.key !== modelKey) composeRef = null;
       let sil = null;
@@ -1928,8 +1950,10 @@
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
       const fd0 = buildFrameDraw(view, vw0, vh0, refSil, W, H, composeMode, currentRatioFor(refSil));
-      // 传入"等效目标像素宽"=画布宽×局部放大率，局部小范围取景也能正确提升分辨率
-      if (!ratioActive) previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
+      // 传入"等效目标像素宽"=画布宽×局部放大率，局部小范围取景也能正确提升分辨率。
+      // 拖动比例条期间及其后 600ms 内不做分辨率切换，避免大幅快速拖动时
+      // 画面在「清晰/模糊」之间来回跳，看起来像抽搐。
+      if (nowPv - ratioInputAt > 600) previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
@@ -1954,17 +1978,21 @@
         composeRatioState = presetRatioForMode(composeMode, refSil);
         modelChanged = true;
       }
-      // 取景平滑：动作/姿势/比例变化时用指数平滑，避免预览框瞬间跳动；
-      // 切换模型时直接对齐，不做跨模型滑动。
+      // 比例由滑条/档位直接决定，永远立即跟随：大幅快速拖动时若做指数缓动，
+      // 预览会追着滑条来回摆动，看起来像抽搐。缓动只保留给「比例不变、
+      // 纯动作/姿势漂移」时的轮廓，且一旦比例变化就立即对齐。
       const targetRatio = currentRatioFor(refSil);
       const nowTs = performance.now();
       const dtMs = pvSmoothAt ? Math.min(80, Math.max(8, nowTs - pvSmoothAt)) : 16;
       pvSmoothAt = nowTs;
-      const k = modelChanged ? 1 : 1 - Math.exp(-dtMs / 110);
+      const ratioChanged = pvSmoothRatio == null || Math.abs(targetRatio - pvSmoothRatio) > 0.01;
+      const snapSil = modelChanged || ratioActive || ratioUserSet || ratioChanged;
       if (!pvSmoothSil || !refSil) {
         pvSmoothSil = refSil;
-        pvSmoothRatio = targetRatio;
+      } else if (snapSil) {
+        pvSmoothSil = { ...refSil };
       } else {
+        const k = 1 - Math.exp(-dtMs / 110);
         const lerp = (a, b) => a + (b - a) * k;
         pvSmoothSil = {
           ...refSil,
@@ -1976,8 +2004,8 @@
           cx: lerp(pvSmoothSil.cx, refSil.cx),
           headCx: lerp(pvSmoothSil.headCx, refSil.headCx),
         };
-        pvSmoothRatio = lerp(pvSmoothRatio == null ? targetRatio : pvSmoothRatio, targetRatio);
       }
+      pvSmoothRatio = targetRatio;
       // 站点 XY/缩放变换同样平滑一层，输入框步进时预览不跳
       const tfTarget = { zoom: tfState.zoom, offX: tfState.offX, offY: tfState.offY };
       if (modelChanged || !pvTfInit) {
