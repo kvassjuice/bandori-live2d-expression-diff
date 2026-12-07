@@ -2,7 +2,7 @@
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
 // @version      3.16.0
-// @description  为 live2d.haneoka.org 批量生成动作×表情差分：智能匹配、ZIP 打包、失败重试；头像/半身/全身/自定义构图，裁剪顶部严格以真实发顶为基准（装饰可超出、发顶完整保留），预览与导出均超采样高清。
+// @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
 // @homepageURL  https://github.com/kvassjuice/bandori-live2d-expression-diff
