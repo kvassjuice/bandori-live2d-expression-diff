@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.18.0
+// @version      3.19.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1029,6 +1029,27 @@
     for (let y = bodyStart; y <= maxY; y++) {
       if (rowR[y] >= 0) bodyW = Math.max(bodyW, rowR[y] - rowL[y] + 1);
     }
+    // 头像/胸像标准比例：肩膀行（颈线以下轮廓首次明显变宽）与胸腹交界
+    // （肩下约 0.55 头高）。两者均以发顶为起点、全身高为分母，供统一滑条使用。
+    const neckY0 = outNeck >= 0 ? outNeck : headEnd;
+    const neckW0 = Math.max(1, rowWidth(neckY0));
+    let shoulderY = -1;
+    const shEnd = Math.min(maxY, neckY0 + Math.round(bh * 0.2));
+    for (let y = neckY0 + 1; y <= shEnd; y++) {
+      if (rowWidth(y) >= neckW0 * 1.3) {
+        shoulderY = y;
+        break;
+      }
+    }
+    if (shoulderY < 0) shoulderY = Math.min(maxY, neckY0 + Math.round(bh * 0.06));
+    const personRows = Math.max(1, maxY - topPx + 1);
+    const headPct = (headHS / personRows) * 100;
+    const avatarPct = clamp(
+      ((shoulderY + Math.max(1, Math.round(bh * 0.01)) - topPx) / personRows) * 100,
+      Math.max(12, headPct * 1.35),
+      60
+    );
+    const halfPct = clamp(avatarPct + headPct * 0.55, avatarPct + 3, 82);
     return {
       // 顶部以真实发顶为准，装饰超出上缘属正常；发顶始终完整保留
       top: topPx * ky,
@@ -1038,6 +1059,8 @@
       w: (maxX - minX + 1) * kx,
       h: (maxY - topPx + 1) * ky,
       bodyW: Math.max(1, bodyW) * kx,
+      avatarRatio: Math.round(avatarPct),
+      halfRatio: Math.round(halfPct),
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
       headH,
@@ -1057,94 +1080,32 @@
     };
   }
 
-  // 固定构图以三张参考图为唯一基准（250×250 像素实测）：
-  // 头像：头宽占画面 60.4%，头顶留白 ≤1%，截至胸口/肩部（参考图一）；
-  // 胸像：头宽占画面 55.2%，头顶留白 ≤1%，截至腰胯（参考图二）；
-  // 全身像：头顶到脚底占画面高度 97%，人物完整且居中（参考图三）。
-  // 取景缩放改为「头宽优先 + 头高安全上限」：头宽决定人物大小，
-  // 所有模型（含戴帽/长发）的头宽占比都对齐参考图；头高上限只用于防止
-  // 窄头模型被过度放大而裁掉下巴，不再用宽高几何平均拉低头宽占比。
+  // 所有构图模式共用同一套「按身高比例截取」算法：滑条数值 = 可见身高占
+  // 发顶→脚底全身高的百分比。头像/胸像的标准值由当前模型肩膀行与胸腹交界
+  // 自动得出；点选模式时滑条重置为该模式的标准值，不记忆上一次拖动的数值。
   const TOP_MARGIN = 0.005;
-  const HALF_TOP_MARGIN = 0.005;
-  const HEAD_TARGET = 0.552;
-  const AVATAR_HEAD_TARGET = 0.604;
-  // 头高上限（头顶→颈线 占画面高度）：参考图一约 66%、图二约 49%，
-  // 预留约 4 个百分点兼容不同头型；仅兜底，不参与常规缩放计算
-  const HEAD_H_MAX = 0.52;
-  const AVATAR_HEAD_H_MAX = 0.7;
-  const FULL_FILL = 0.97;
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
-  // 各模式的截取比例（真实物理比例 = 可见身高占「头顶→脚底」全身高的百分比）。
-  // 头像/半身默认值由参考图像素拟合得出（23% / 31%），可在拖动条上自由调整；
-  // 拖动条在默认位置时严格等于标准取景（头宽对齐参考图、头高上限兜底）。
   const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
-  const composeRatioByMode = { avatar: 23, half: 31, full: 100, custom: 50 };
-  // 用户是否手动拖过该模式的比值：拖过就保留，避免切走再切回被重置
-  const composeRatioTouched = { avatar: false, half: false, full: false, custom: false };
-  // 最近一次轮廓测量（预览循环逐帧更新），用于计算拖动条默认的真实物理比例
+  let composeRatioState = COMPOSE_RATIO_STD.half;
+  let ratioUserSet = false;
   let lastSil = null;
-  // 各模型实测出的标准比例（可见身高占全身高 %）——按模型缓存，
-  // 只在数值变化 ≥1 个百分点时更新，避免呼吸动画导致读数抖动
-  const stdRatioCache = new WeakMap();
 
-  // 由头宽目标求标准缩放：头宽决定人物大小（跨模型对齐参考图占比），
-  // 头高上限只兜底防止窄头模型被放大到裁掉下巴。
-  function stdScaleForHead(sil, W, H, headFrac, headHMax) {
-    if (!sil || !(sil.headW > 0)) return 0;
-    const base = Math.min(W, H);
-    let s = (base * headFrac) / sil.headW;
-    if (sil.headH > 0 && headHMax > 0) s = Math.min(s, (H * headHMax) / sil.headH);
-    return clamp(s, 0.02, 32);
-  }
-
-  // 当前模式下标准取景所对应的可见身高占比（%）：由当前模型实测得出，
-  // 随模型（头身比、身高）自适应，不写死常量；同一模型切换模式再切回来数值一致。
-  function stdRatioForMode(mode) {
+  // 当前模型下该模式的标准比例
+  function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
-    if (mode === 'custom') return composeRatioByMode.custom;
-    const sil = lastSil;
-    const { w: W, h: H } = getOutputSize();
-    if (sil && sil.headW > 0 && sil.headH > 0 && sil.h > 0) {
-      const headFrac = mode === 'avatar' ? AVATAR_HEAD_TARGET : HEAD_TARGET;
-      const headHMax = mode === 'avatar' ? AVATAR_HEAD_H_MAX : HEAD_H_MAX;
-      const sStd = stdScaleForHead(sil, W, H, headFrac, headHMax);
-      const v = (H / (sStd * sil.h)) * 100;
-      if (Number.isFinite(v)) return clamp(Math.round(v), 6, 100);
+    if (mode === 'custom') return composeRatioState;
+    const s = sil || lastSil;
+    if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
+      return mode === 'avatar' ? s.avatarRatio : s.halfRatio;
     }
     return COMPOSE_RATIO_STD[mode] || 50;
   }
 
-  // 更新当前模型的标准比例缓存（数值变化 ≥1 个百分点才写入，杜绝读数抖动）
-  function updateStdRatioCache(state, sil, vw, vh, W, H) {
-    if (!sil || !(sil.h > 0) || !(sil.headW > 0)) return;
-    const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
-    const key = models && models[0];
-    if (!key) return;
-    let rec = stdRatioCache.get(key);
-    if (!rec) {
-      rec = { avatar: null, half: null };
-      stdRatioCache.set(key, rec);
-    }
-    const pairs = [
-      ['avatar', AVATAR_HEAD_TARGET, AVATAR_HEAD_H_MAX],
-      ['half', HEAD_TARGET, HEAD_H_MAX],
-    ];
-    for (const [mode, headFrac, headHMax] of pairs) {
-      const sStd = stdScaleForHead(sil, W, H, headFrac, headHMax);
-      const v = Math.round(clamp((H / (sStd * sil.h)) * 100, 6, 100));
-      // 差异 ≥2 个百分点才更新：避免呼吸动画/发丝摆动造成读数抖动
-      if (rec[mode] == null || Math.abs(rec[mode] - v) >= 2) rec[mode] = v;
-    }
-  }
-
-  // 读取当前模型缓存的标准比例（切换模式再切回来数值一致）
-  function cachedStdRatio(mode) {
-    const st = previewPageState();
-    const models = st && st.handle && st.handle.getModels ? st.handle.getModels() : [];
-    const key = models && models[0];
-    const rec = key ? stdRatioCache.get(key) : null;
-    if (rec && rec[mode] != null) return rec[mode];
-    return stdRatioForMode(mode);
+  // 当前实际使用的比例：用户手动拖过则用滑条值，否则用当前模型的标准值
+  function currentRatioFor(sil) {
+    if (composeMode === 'custom') return composeRatioState;
+    if (ratioUserSet) return composeRatioState;
+    return presetRatioForMode(composeMode, sil);
   }
 
   // 计算截取窗口内实际轮廓的左右边界（利用逐行采样，避免把张开的手臂等全部算进来）
@@ -1174,8 +1135,10 @@
     const r = clamp(Number(ratio) / 100, 0, 1);
     // 最小截取 2% 身高：避免 0% 时只截到 1px 透明边缘，导致预览出现空白画面
     let cropH = Math.max(2, fullH * Math.max(r, 0.02));
-    // 先按身高比例确定截取高度，再由输出宽高比反推截取宽度并铺满画面
-    let s = clamp((H * (1 - TOP_MARGIN)) / cropH, 0.02, 32);
+    // 先按身高比例确定截取高度，再由输出宽高比反推截取宽度并铺满画面。
+    // 100% 全身像保留 3% 底部留白（与参考图三一致），其余模式铺满底部。
+    const fillH = r >= 0.999 ? 0.97 : 1 - TOP_MARGIN;
+    let s = clamp((H * fillH) / cropH, 0.02, 32);
     let srcW = W / s;
     if (vw > 0 && srcW > vw) {
       srcW = vw;
@@ -1183,11 +1146,13 @@
     }
     if (vh > 0 && cropH > vh) {
       cropH = vh;
-      s = Math.min(s, (H * (1 - TOP_MARGIN)) / cropH);
+      s = Math.min(s, (H * fillH) / cropH);
       srcW = Math.min(srcW, W / s);
     }
     const b = cropWindowBounds(sil, top, top + cropH);
-    const cropCx = (b.left + b.right) / 2;
+    // 截取窗口以人物本体中轴（颈部/躯干/包围盒中位数）居中，
+    // 不再按可见轮廓包围盒中心，避免单臂、侧发、帽饰把人物带偏。
+    const cropCx = Number.isFinite(sil.headCx) ? sil.headCx : (b.left + b.right) / 2;
     let srcX = cropCx - srcW / 2;
     if (vw > 0) {
       if (srcX < 0) srcX = 0;
@@ -1253,67 +1218,25 @@
     const sh = Math.max(1, frame.sh);
     const s = frame.dw / sw;
     const s2 = s * z;
-    const ax = sil && sil.headCx != null ? sil.headCx : sw / 2;
-    const ay = sil && sil.top != null ? sil.top : sh * 0.1;
-    const px = frame.dx + s * ax;
-    const py = frame.dy + s * ay;
+    // 锚点要换算到截取窗口内的相对坐标：截取帧的 sx/sy 不一定为 0
+    const ax = sil && sil.headCx != null ? sil.headCx : frame.sx + sw / 2;
+    const ay = sil && sil.top != null ? sil.top : frame.sy + sh * 0.1;
+    const rx = ax - frame.sx;
+    const ry = ay - frame.sy;
+    const px = frame.dx + s * rx;
+    const py = frame.dy + s * ry;
     return {
       ...frame,
       dw: sw * s2,
       dh: sh * s2,
       // 头部锚点保持原位；站点位移（画布像素）换算到输出像素后叠加
-      dx: px - s2 * ax + ox * s,
-      dy: py - s2 * ay + oy * s,
+      dx: px - s2 * rx + ox * s,
+      dy: py - s2 * ry + oy * s,
     };
   }
 
-  // 头像 / 半身：头宽对齐参考图占比，头顶贴顶部留白，头部水平居中。
-  // sil.headW 经颈部收缩检测（不含肩臂）；头高仅作放大上限，
-  // 保证窄头/长发模型也能完整保留脸部，不被裁掉下巴。
-  function frameFromHead(vw, vh, sil, W, H, headFrac, headHMax, topFrac) {
-    if (!sil || !sil.headW) return null;
-    const s = stdScaleForHead(sil, W, H, headFrac, headHMax);
-    if (!(s > 0)) return null;
-    const dx = W / 2 - s * sil.headCx;
-    const dy = H * topFrac - s * sil.top;
-    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
-  }
-
-  // 头像 / 半身 + 真实物理比例拖动条：ratio = 可见身高占全身高（头顶→脚底）的百分比。
-  // 标准取景（头宽对齐参考图、头高上限兜底）本身也等价于某个可见身高占比 vStd；
-  // 因此「标准取景」与「拖动比例」是同一条曲线：未拖动时用 vStd（随模型自适应），
-  // 拖动后用用户值，两者切换不会跳变。
-  function frameAdjustable(vw, vh, sil, W, H, headFrac, headHMax, topFrac, ratio) {
-    const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHMax, topFrac);
-    if (!std) return null;
-    if (!(sil.h > 0)) return std;
-    const sStd = std.dw / vw;
-    // 标准取景对应的可见身高占比（%）：模型不同、比例不同，数值随模型自适应
-    const vStd = (H / (sStd * sil.h)) * 100;
-    const r = ratio === null || ratio === undefined ? vStd : Number(ratio);
-    if (!Number.isFinite(r)) return std;
-    const v = clamp(r / 100, 0.06, 1.2);
-    // 安全护栏：相对标准取景限制在 0.2×~4×，任何异常比例值都不会造成暴走放大
-    const s = clamp(H / (sil.h * v), sStd * 0.2, sStd * 4);
-    const dx = W / 2 - s * sil.headCx;
-    const dy = H * topFrac - s * sil.top;
-    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
-  }
-
-  // 全身：按头顶→脚底的高度占画面 97% 取景，人物完整保留。
-  // 水平轴取人物本体中轴（颈部/躯干/包围盒中位数），头部随之居中；
-  // 宽度按颈部以下的身体宽度拟合，宽帽/头饰允许超出画面左右边界。
-  function frameFull(vw, vh, sil, W, H) {
-    if (!sil || !(sil.h > 0)) return null;
-    const fitH = (H * FULL_FILL) / sil.h;
-    const fitW = (W * 0.98) / Math.max(1, sil.bodyW || sil.w);
-    const s = clamp(Math.min(fitH, fitW), 0.02, 32);
-    const dx = W / 2 - s * sil.headCx;
-    const dy = H * TOP_MARGIN - s * sil.top;
-    return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
-  }
-
-  // 统一生成一帧的绘制参数；autoZoom 关闭时退化为整幅适配
+  // 统一生成一帧的绘制参数：所有模式共用同一套按身高比例截取算法。
+  // ratio = 可见身高占发顶→脚底全身高的百分比；full 默认 100%，custom 用滑条值。
   function buildFrameDraw(view, vw, vh, sil, W, H, mode, ratio) {
     if (!view || vw <= 0 || vh <= 0) return null;
     if (!ui.optZoom || !ui.optZoom.checked) {
@@ -1322,56 +1245,16 @@
       const dh = vh * fit;
       return { sx: 0, sy: 0, sw: vw, sh: vh, dx: (W - dw) / 2, dy: (H - dh) / 2, dw, dh };
     }
-    // 头像 / 胸像：未手动拖动比例条时走头宽/头高基准（跨角色归一化，
-    // 与参考图一致且切换模式不变）；手动拖过才按身高比例微调
     const rNum = ratio === null || ratio === undefined ? NaN : Number(ratio);
-    const rUse = Number.isFinite(rNum) && rNum >= 0 ? rNum : null;
-    let frame = null;
-    let allowTf = true;
-    if (!mode || mode === 'half') {
-      frame = frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_MAX, HALF_TOP_MARGIN, rUse);
-    } else if (mode === 'avatar') {
-      frame = frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_MAX, TOP_MARGIN, rUse);
-    } else if (mode === 'full') {
-      // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
-      // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
-      const rFull = ratio === null || ratio === undefined ? 100 : Number(ratio);
-      if (!Number.isFinite(rFull) || rFull >= 100) {
-        frame = frameFull(vw, vh, sil, W, H);
-        allowTf = false; // 全身像始终完整人物，不随站点缩放/位移裁掉头脚
-      }
-    }
-    if (!frame) {
-      // 自定义 100% 与全身像完全一致，避免两种模式在同一比例下出现位置/尺寸偏差
-      if (mode === 'custom' && Number(ratio) >= 100) {
-        frame = frameFull(vw, vh, sil, W, H);
-        allowTf = false;
-      } else {
-        const layout = cropComposeLayout(sil, W, H, ratio, vw, vh);
-        if (!layout) return null;
-        const s = layout.s;
-        const dw = layout.srcW * s;
-        const dh = layout.srcH * s;
-        // 取景窗口整体水平居中（不能按源坐标换算，否则人物会偏出画面）
-        frame = { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx: (W - dw) / 2, dy: H * TOP_MARGIN, dw, dh };
-      }
-    }
-    // 站点变换（缩放/偏移）作为取景层叠加：与比例滑块配合而非互相覆盖
-    return applyTfLayer(frame, sil, W, H, allowTf);
-  }
-
-  function composeRatioValue() {
-    const v = parseFloat(ui.composeRatio && ui.composeRatio.value);
-    const val = Number.isFinite(v)
-      ? clamp(v, 0, 100)
-      : composeRatioByMode[composeMode] != null
-        ? composeRatioByMode[composeMode]
-        : COMPOSE_RATIO_STD[composeMode] || 50;
-    // 自定义模式始终按比例截取；其余模式未手动拖动时返回 null → 走标准取景，
-    // 保证切换模式/换装/分辨率变化后取景完全一致
-    if (composeMode === 'custom') return val;
-    if (!composeRatioTouched[composeMode]) return null;
-    return val;
+    const r = Number.isFinite(rNum) ? clamp(rNum, 0, 100) : presetRatioForMode(mode, sil);
+    const layout = cropComposeLayout(sil, W, H, r, vw, vh);
+    if (!layout) return null;
+    const s = layout.s;
+    const dw = layout.srcW * s;
+    const dh = layout.srcH * s;
+    const frame = { sx: layout.srcX, sy: layout.srcY, sw: layout.srcW, sh: layout.srcH, dx: (W - dw) / 2, dy: H * TOP_MARGIN, dw, dh };
+    // 100% 全身像不叠加站点缩放/位移，保证人物永远完整
+    return applyTfLayer(frame, sil, W, H, r < 100);
   }
 
   function mirrorSettings() {
@@ -1584,14 +1467,9 @@
       });
     }
     if (ui.composeRatio) {
-      // 未手动拖动过的模式：显示当前模型实测的标准比例（按模型自适应，
-      // 数值缓存稳定不抖动）；拖动过的模式显示用户自己的值
-      const r =
-        composeMode !== 'custom' && !composeRatioTouched[composeMode]
-          ? cachedStdRatio(composeMode)
-          : composeRatioByMode[composeMode] != null
-            ? composeRatioByMode[composeMode]
-            : cachedStdRatio(composeMode);
+      // 非自定义模式：显示当前模型的标准比例（未手动拖动时）；
+      // 手动拖动后显示用户值；自定义模式始终显示当前滑条值
+      const r = currentRatioFor(lastSil);
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
       // 全身像同样允许拖动比例（往下拖按身高比例截取，100% 即完整人物）
       ui.composeRatio.disabled = !zoomOn;
@@ -1821,11 +1699,10 @@
       forceRender(app);
       let sil = measureHeadRect(view);
       lastSil = sil;
-      updateStdRatioCache(state, sil, view.width || 400, view.height || 400, W, H);
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
       // 取景放大时先把站点渲染分辨率提上来，预览与成图同样走最清晰缩放
-      const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, composeRatioValue());
+      const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, composeMode, currentRatioFor(sil));
       // 传入"等效目标像素宽"=画布宽×局部放大率，自定义模式截取范围小也能正确提升分辨率
       previewSSApply(app, view, fd0 ? vw0 * (fd0.dw / Math.max(1, fd0.sw)) : 0);
       const vw = view.width || 400;
@@ -1833,13 +1710,12 @@
       if (vw !== vw0 || vh !== vh0) {
         sil = measureHeadRect(view);
         lastSil = sil;
-        updateStdRatioCache(state, sil, vw, vh, W, H);
       }
-      const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
+      const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, currentRatioFor(sil), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
-      // 标准比例按模型自适应：数值变化时同步刷新读数（不打断用户拖动）
-      if (composeMode !== 'custom' && !composeRatioTouched[composeMode]) {
-        const cur = cachedStdRatio(composeMode);
+      // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
+      if (composeMode !== 'custom' && !ratioUserSet) {
+        const cur = currentRatioFor(sil);
         if (ui.composeRatio && document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(cur);
         if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(cur)}%`;
       }
@@ -1859,7 +1735,6 @@
 
     // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
     const mode = composeMode;
-    const ratio = composeRatioValue();
     const autoZoom = !!(ui.optZoom && ui.optZoom.checked);
     // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
     // （先读取站点变换量：适配会临时改模型缩放，之后再读会被污染）
@@ -1902,6 +1777,7 @@
       let vw = vw0;
       let vh = vh0;
       let sil = autoZoom ? measureHeadRect(view) : null;
+      const ratio = currentRatioFor(sil);
       const renderer = app.renderer;
       let restoreSS = null;
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
@@ -4376,7 +4252,6 @@
           zoom: ui.optZoom.checked,
           autoRetry: ui.optAutoRetry.checked,
           composeMode,
-          ratioByMode: { ...composeRatioByMode },
           mirrorH: !!(ui.mirrorH && ui.mirrorH.checked),
           mirrorV: !!(ui.mirrorV && ui.mirrorV.checked),
           outW: ui.optOutW.value,
@@ -4852,14 +4727,6 @@
     if (typeof prefs.zoom === 'boolean') ui.optZoom.checked = prefs.zoom;
     if (typeof prefs.autoRetry === 'boolean') ui.optAutoRetry.checked = prefs.autoRetry;
     if (['avatar', 'half', 'full', 'custom'].includes(prefs.composeMode)) composeMode = prefs.composeMode;
-    if (prefs.ratioByMode && typeof prefs.ratioByMode === 'object') {
-      ['avatar', 'half', 'full', 'custom'].forEach((k) => {
-        if (Number.isFinite(Number(prefs.ratioByMode[k]))) composeRatioByMode[k] = clamp(Number(prefs.ratioByMode[k]), 0, 100);
-      });
-    } else if (Number.isFinite(Number(prefs.composeRatio))) {
-      // 旧版本单值偏好：仅作为自定义模式的初始比例
-      composeRatioByMode.custom = clamp(Number(prefs.composeRatio), 0, 100);
-    }
     if (typeof prefs.mirrorH === 'boolean') ui.mirrorH.checked = prefs.mirrorH;
     if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
     if (prefs.outW) ui.optOutW.value = prefs.outW;
@@ -5032,10 +4899,9 @@
       b.addEventListener('click', () => {
         if (!ui.optZoom.checked) return;
         composeMode = b.getAttribute('data-mode') || 'half';
-        // 切换模式：没手动拖过的模式吸附到参考图标准比例；拖过的保留用户值
-        if (composeMode !== 'custom' && !composeRatioTouched[composeMode]) {
-          composeRatioByMode[composeMode] = stdRatioForMode(composeMode);
-        }
+        // 点选模式：滑条立即重置为该模式在当前模型下的标准值，不记忆上次拖动
+        ratioUserSet = false;
+        composeRatioState = presetRatioForMode(composeMode, lastSil);
         syncComposeUI();
         savePrefs();
         scheduleComposePreview();
@@ -5044,8 +4910,8 @@
     ui.composeRatio.addEventListener('input', () => {
       if (ui.composeRatio.disabled) return;
       const v = clamp(parseFloat(ui.composeRatio.value) || 0, 0, 100);
-      composeRatioByMode[composeMode] = v;
-      composeRatioTouched[composeMode] = true;
+      composeRatioState = v;
+      ratioUserSet = true;
       // 拖动过程中即时刷新读数（syncComposeUI 在滑块聚焦时不回写，避免打断拖动）
       if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(v)}%`;
       // 实时预览循环逐帧读取当前值，拖动过程零延迟同步
