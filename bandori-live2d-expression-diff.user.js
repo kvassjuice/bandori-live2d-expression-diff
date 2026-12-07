@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.8
+// @version      3.17.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -948,25 +948,43 @@
       }
       if (best) {
         const res = best.res;
-        // 硬性约束（最高优先级）：顶部基准一律取真实发顶，
-        // 帽子/发饰/头盔/头纱等装饰顶不得作为参考，其超出画面上缘属正常；
-        // 发色检测不可信时回退全轮廓顶（锚点偏高，发顶必然完整在框内）
-        if (res.hTop > minY) topRow = res.hTop;
-        if (best.shapeOk && res.neck2 > res.hTop) outNeck = res.neck2;
-        // 形状不可信（长发垂胸使颈线过深/找不到）但脸盒可靠：颈线以脸带下缘封顶回退
-        if (!best.shapeOk && faceNeckCap >= 0) outNeck = res.neck2 >= 0 ? Math.min(res.neck2, faceNeckCap) : faceNeckCap;
-        // 头宽双向校正：发色跨度基于修正后的颈线区间，比全轮廓估计更准
-        // （头盔/发冠会让旧颈线误判提前，导致全轮廓头宽反而偏小）
-        if ((best.shapeOk || faceNeckCap >= 0) && Math.abs(res.hW - headW) > headW * 0.08) headW = res.hW;
+        // 采纳发色修正的门槛：头形合理（有正常的颈线收缩），或候选色确实
+        // 位于真实发顶附近且宽度与全轮廓同一量级。否则多为浅色发/长发/
+        // 服装同色导致候选落到衣服上，此时保留全轮廓估计，避免头宽被缩到
+        // 真实值的零头，使头像/胸像取景异常放大。
+        const nearTop = res.hTop <= minY + Math.max(2, Math.round(bh * 0.05));
+        const trust = best.shapeOk || (nearTop && res.hW >= headW * 0.5);
+        if (trust) {
+          // 硬性约束（最高优先级）：顶部基准一律取真实发顶，
+          // 帽子/发饰/头盔/头纱等装饰顶不得作为参考，其超出画面上缘属正常；
+          // 发色检测不可信时回退全轮廓顶（锚点偏高，发顶必然完整在框内）
+          if (res.hTop > minY) topRow = res.hTop;
+          if (best.shapeOk && res.neck2 > res.hTop) outNeck = res.neck2;
+          // 形状不可信（长发垂胸使颈线过深/找不到）但脸盒可靠：颈线以脸带下缘封顶回退
+          if (!best.shapeOk && faceNeckCap >= 0) outNeck = res.neck2 >= 0 ? Math.min(res.neck2, faceNeckCap) : faceNeckCap;
+          // 头宽双向校正：发色跨度基于修正后的颈线区间，比全轮廓估计更准
+          // （头盔/发冠会让旧颈线误判提前，导致全轮廓头宽反而偏小）
+          if ((best.shapeOk || faceNeckCap >= 0) && Math.abs(res.hW - headW) > headW * 0.08) headW = res.hW;
+        }
       }
       // 水平锚点=人物本体中轴（脸部中心）：歪戴的南瓜帽等会把发色跨度中点
       // 带偏，导致人物整体偏离中轴线；装饰可超出画面左右缘，本体不许偏
       if (faceCx >= 0) headCx = faceCx;
     }
-    // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
-    // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
-    // 颈线不可用时回退头高带（头顶+22% 身高），避免 headH=0 使取景几何平均失效
-    const headH = Math.max(0, (outNeck >= 0 ? outNeck : headEnd) - topRow) * ky;
+    // 头高（头顶→颈部收缩）：颈线不可用时回退头高带（头顶+22% 身高）。
+    // 最终再做一次合理性校验：头高不足头宽的 55% 说明头部度量被上衣/装饰
+    // 带偏，回退全轮廓颈线（正常头型不会出现如此扁的"头"）。
+    let headHS = Math.max(0, (outNeck >= 0 ? outNeck : headEnd) - topRow);
+    if (headW > 0 && headHS > 0 && headHS < headW * 0.55 && neckRow > minY) {
+      topRow = minY;
+      outNeck = neckRow;
+      headW = 0;
+      for (let y = minY; y <= neckRow; y++) {
+        if (rowR[y] >= 0) headW = Math.max(headW, rowR[y] - rowL[y] + 1);
+      }
+      headHS = Math.max(1, neckRow - minY);
+    }
+    const headH = headHS * ky;
     return {
       // 取景顶部一律锚定全轮廓顶（真实最高像素）：发色检测只用于头宽/头高，
       // 绝不能让它决定截取上边界——亮色/渐变发顶被漏检时就会把头顶整片裁掉。
@@ -996,25 +1014,26 @@
     };
   }
 
-  // 固定构图按参考图取景比例严格执行。取景锚定「真实头宽」——
-  // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），
-  // 与参考图像素拟合结果一致（头像 s=4.49、半身 s=4.18 均可复现）。
-  // 头像：头宽约占画面 66%，头顶留白 0.5%，截至胸口（参考图一）；
-  // 胸像：头宽约占画面 51.7%，头顶留白 0.5%，截至胸部/上腹（参考图二）；
-  // 半身（全身）：头顶到脚底约占画面高度 97%，身体水平居中（参考图三）。
-  // 自定义仍按头顶→脚底的身高比例截取。
+  // 固定构图以三张参考图为唯一基准（250×250 像素实测）：
+  // 头像：头宽占画面 60.4%，头顶留白 ≤1%，截至胸口/肩部（参考图一）；
+  // 胸像：头宽占画面 55.2%，头顶留白 ≤1%，截至腰胯（参考图二）；
+  // 全身像：头顶到脚底占画面高度 97%，人物完整且居中（参考图三）。
+  // 取景缩放改为「头宽优先 + 头高安全上限」：头宽决定人物大小，
+  // 所有模型（含戴帽/长发）的头宽占比都对齐参考图；头高上限只用于防止
+  // 窄头模型被过度放大而裁掉下巴，不再用宽高几何平均拉低头宽占比。
   const TOP_MARGIN = 0.005;
   const HALF_TOP_MARGIN = 0.005;
-  const HEAD_TARGET = 0.517;
-  const AVATAR_HEAD_TARGET = 0.66;
-  // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
-  const HEAD_H_TARGET = 0.467;
-  const AVATAR_HEAD_H_TARGET = 0.638;
+  const HEAD_TARGET = 0.552;
+  const AVATAR_HEAD_TARGET = 0.604;
+  // 头高上限（头顶→颈线 占画面高度）：参考图一约 66%、图二约 49%，
+  // 预留约 4 个百分点兼容不同头型；仅兜底，不参与常规缩放计算
+  const HEAD_H_MAX = 0.52;
+  const AVATAR_HEAD_H_MAX = 0.7;
   const FULL_FILL = 0.97;
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   // 各模式的截取比例（真实物理比例 = 可见身高占「头顶→脚底」全身高的百分比）。
   // 头像/半身默认值由参考图像素拟合得出（23% / 31%），可在拖动条上自由调整；
-  // 拖动条在默认位置时严格等于标准取景（头宽+头高几何平均校准结果）。
+  // 拖动条在默认位置时严格等于标准取景（头宽对齐参考图、头高上限兜底）。
   const COMPOSE_RATIO_STD = { avatar: 23, half: 31, full: 100, custom: 50 };
   const composeRatioByMode = { avatar: 23, half: 31, full: 100, custom: 50 };
   // 用户是否手动拖过该模式的比值：拖过就保留，避免切走再切回被重置
@@ -1025,6 +1044,16 @@
   // 只在数值变化 ≥1 个百分点时更新，避免呼吸动画导致读数抖动
   const stdRatioCache = new WeakMap();
 
+  // 由头宽目标求标准缩放：头宽决定人物大小（跨模型对齐参考图占比），
+  // 头高上限只兜底防止窄头模型被放大到裁掉下巴。
+  function stdScaleForHead(sil, W, H, headFrac, headHMax) {
+    if (!sil || !(sil.headW > 0)) return 0;
+    const base = Math.min(W, H);
+    let s = (base * headFrac) / sil.headW;
+    if (sil.headH > 0 && headHMax > 0) s = Math.min(s, (H * headHMax) / sil.headH);
+    return clamp(s, 0.02, 32);
+  }
+
   // 当前模式下标准取景所对应的可见身高占比（%）：由当前模型实测得出，
   // 随模型（头身比、身高）自适应，不写死常量；同一模型切换模式再切回来数值一致。
   function stdRatioForMode(mode) {
@@ -1033,11 +1062,9 @@
     const sil = lastSil;
     const { w: W, h: H } = getOutputSize();
     if (sil && sil.headW > 0 && sil.headH > 0 && sil.h > 0) {
-      const base = Math.min(W, H);
       const headFrac = mode === 'avatar' ? AVATAR_HEAD_TARGET : HEAD_TARGET;
-      const headHFrac = mode === 'avatar' ? AVATAR_HEAD_H_TARGET : HEAD_H_TARGET;
-      const sW = (base * headFrac) / sil.headW;
-      const sStd = sil.headH > 0 ? Math.sqrt(sW * ((base * headHFrac) / sil.headH)) : sW;
+      const headHMax = mode === 'avatar' ? AVATAR_HEAD_H_MAX : HEAD_H_MAX;
+      const sStd = stdScaleForHead(sil, W, H, headFrac, headHMax);
       const v = (H / (sStd * sil.h)) * 100;
       if (Number.isFinite(v)) return clamp(Math.round(v), 6, 100);
     }
@@ -1055,14 +1082,12 @@
       rec = { avatar: null, half: null };
       stdRatioCache.set(key, rec);
     }
-    const base = Math.min(W, H);
     const pairs = [
-      ['avatar', AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET],
-      ['half', HEAD_TARGET, HEAD_H_TARGET],
+      ['avatar', AVATAR_HEAD_TARGET, AVATAR_HEAD_H_MAX],
+      ['half', HEAD_TARGET, HEAD_H_MAX],
     ];
-    for (const [mode, headFrac, headHFrac] of pairs) {
-      const sW = (base * headFrac) / sil.headW;
-      const sStd = sil.headH > 0 ? Math.sqrt(sW * ((base * headHFrac) / sil.headH)) : sW;
+    for (const [mode, headFrac, headHMax] of pairs) {
+      const sStd = stdScaleForHead(sil, W, H, headFrac, headHMax);
       const v = Math.round(clamp((H / (sStd * sil.h)) * 100, 6, 100));
       // 差异 ≥2 个百分点才更新：避免呼吸动画/发丝摆动造成读数抖动
       if (rec[mode] == null || Math.abs(rec[mode] - v) >= 2) rec[mode] = v;
@@ -1199,26 +1224,24 @@
     };
   }
 
-  // 头像 / 半身：按真实头宽+头高取景（几何平均），头顶贴顶部留白，头部水平居中。
-  // sil.headW 经颈部收缩检测（不含肩臂），sil.headH 为头顶→颈部；
-  // 两者误差方向相反，几何平均后与参考图拟合缩放（头像 4.49 / 半身 4.18）对齐，
-  // 头像截到胸口、半身截到腰胯，人物大小与五官/服饰细节同参考一致。
-  function frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac) {
+  // 头像 / 半身：头宽对齐参考图占比，头顶贴顶部留白，头部水平居中。
+  // sil.headW 经颈部收缩检测（不含肩臂）；头高仅作放大上限，
+  // 保证窄头/长发模型也能完整保留脸部，不被裁掉下巴。
+  function frameFromHead(vw, vh, sil, W, H, headFrac, headHMax, topFrac) {
     if (!sil || !sil.headW) return null;
-    const base = Math.min(W, H);
-    const sW = (base * headFrac) / sil.headW;
-    const s = sil.headH > 0 ? clamp(Math.sqrt(sW * ((base * headHFrac) / sil.headH)), 0.02, 32) : clamp(sW, 0.02, 32);
+    const s = stdScaleForHead(sil, W, H, headFrac, headHMax);
+    if (!(s > 0)) return null;
     const dx = W / 2 - s * sil.headCx;
     const dy = H * topFrac - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
 
   // 头像 / 半身 + 真实物理比例拖动条：ratio = 可见身高占全身高（头顶→脚底）的百分比。
-  // 标准取景（头宽+头高几何平均，参考图校准）本身也等价于某个可见身高占比 vStd；
+  // 标准取景（头宽对齐参考图、头高上限兜底）本身也等价于某个可见身高占比 vStd；
   // 因此「标准取景」与「拖动比例」是同一条曲线：未拖动时用 vStd（随模型自适应），
   // 拖动后用用户值，两者切换不会跳变。
-  function frameAdjustable(vw, vh, sil, W, H, headFrac, headHFrac, topFrac, ratio) {
-    const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHFrac, topFrac);
+  function frameAdjustable(vw, vh, sil, W, H, headFrac, headHMax, topFrac, ratio) {
+    const std = frameFromHead(vw, vh, sil, W, H, headFrac, headHMax, topFrac);
     if (!std) return null;
     if (!(sil.h > 0)) return std;
     const sStd = std.dw / vw;
@@ -1234,15 +1257,35 @@
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
 
-  // 全身：按头顶→脚底的高度占画面 97% 取景，身体水平居中，完整保留人物。
+  // 全身：按头顶→脚底的高度占画面 97% 取景，人物完整保留。
+  // 水平轴取躯干段（35%~75% 身高）逐行轮廓中线的中位数：对称站姿与包围盒
+  // 中心一致；单臂张开等非对称姿势也不会把人物整体带偏；头部自然落在中轴线上。
   // 人物较宽（如张开手臂）时以宽度为准缩小，保证全身不被左右裁切。
+  function bodyAxisX(sil) {
+    const sp = sil && sil.sample;
+    if (sp && sp.rowL && sp.rowR && sp.maxY > sp.minY) {
+      const h = sp.maxY - sp.minY;
+      const y0 = sp.minY + Math.round(h * 0.35);
+      const y1 = sp.minY + Math.round(h * 0.75);
+      const cs = [];
+      for (let y = y0; y <= y1; y++) {
+        if (sp.rowR[y] < 0 || sp.rowL[y] >= sp.sw) continue;
+        cs.push((sp.rowL[y] + sp.rowR[y]) / 2);
+      }
+      if (cs.length >= 5) {
+        cs.sort((a, b) => a - b);
+        return cs[Math.floor(cs.length / 2)] * sp.kx;
+      }
+    }
+    return sil ? (sil.left + sil.right) / 2 : 0;
+  }
+
   function frameFull(vw, vh, sil, W, H) {
     if (!sil || !(sil.h > 0)) return null;
     const fitH = (H * FULL_FILL) / sil.h;
     const fitW = (W * 0.98) / Math.max(1, sil.w);
     const s = clamp(Math.min(fitH, fitW), 0.02, 32);
-    const cx = (sil.left + sil.right) / 2;
-    const dx = W / 2 - s * cx;
+    const dx = W / 2 - s * bodyAxisX(sil);
     const dy = H * TOP_MARGIN - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
   }
@@ -1263,9 +1306,9 @@
     let frame = null;
     let allowTf = true;
     if (!mode || mode === 'half') {
-      frame = frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_TARGET, HALF_TOP_MARGIN, rUse);
+      frame = frameAdjustable(vw, vh, sil, W, H, HEAD_TARGET, HEAD_H_MAX, HALF_TOP_MARGIN, rUse);
     } else if (mode === 'avatar') {
-      frame = frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, rUse);
+      frame = frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_MAX, TOP_MARGIN, rUse);
     } else if (mode === 'full') {
       // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
       // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
@@ -4617,8 +4660,8 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头宽约 66%、截到胸口；比例条按真实身高微调">头像</button>
-              <button type="button" data-mode="half" class="on" title="默认：头宽约 52%、截到胸部；比例条按真实身高微调">胸像</button>
+              <button type="button" data-mode="avatar" title="头宽约占画面 60%，截到胸口；比例条按真实身高微调">头像</button>
+              <button type="button" data-mode="half" class="on" title="默认：头宽约占画面 55%，截到腰胯；比例条按真实身高微调">胸像</button>
               <button type="button" data-mode="full" title="完整人物，身高约占 97%；比例条往下拖动可裁剪">全身像</button>
               <button type="button" data-mode="custom" title="按头顶→脚底比例截取">自定义</button>
             </div>
