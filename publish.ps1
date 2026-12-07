@@ -1,5 +1,6 @@
-﻿# 发布脚本：升级版本号 -> 语法检查 -> 提交 -> 推送
-# Greasy Fork 与 OpenUserJS 已绑定本仓库，推送后会自动同步
+﻿# 发布脚本：升级版本号 -> 语法检查 -> 提交 -> 推送（如有远端）
+# GitHub 备份仓库已删除，分发以 Greasy Fork / OpenUserJS 为准：
+#   推送后若仍绑定 webhook 会自动同步；无远端时需手动将 .user.js 上传到两站更新版本
 #
 # 用法：
 #   ./publish.ps1                      # 仅提交并推送当前改动
@@ -44,5 +45,10 @@ if ($LASTEXITCODE -eq 0) {
 }
 
 git commit -m $Message
-git push
-Write-Host "已推送，Greasy Fork / OpenUserJS 将自动同步"
+$remote = git remote get-url origin 2>$null
+if ($LASTEXITCODE -eq 0 -and $remote) {
+  git push
+  Write-Host "已推送，绑定的分发站将自动同步"
+} else {
+  Write-Host "无 GitHub 远端，已本地提交。请手动上传 .user.js 到 Greasy Fork / OpenUserJS"
+}
