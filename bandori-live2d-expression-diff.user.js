@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.13.0
+// @version      3.14.0
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览实时跟随参数变化并与导出共用同一渲染管线（常规尺寸像素一致）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -657,32 +657,32 @@
     // 导致头像/半身取景缩放偏小、人物比例失调、五官与服饰细节丢失。
     const bh = maxY - minY + 1;
     const rowWidth = (y) => (rowR[y] >= 0 ? rowR[y] - rowL[y] + 1 : 0);
-    let runMax = 0;
-    let runRow = minY;
-    let neckRow = -1;
-    const scanEnd = Math.min(maxY, minY + Math.round(bh * 0.45));
-    for (let y = minY; y <= scanEnd; y++) {
-      const wRow = rowWidth(y);
-      if (wRow > runMax) {
-        runMax = wRow;
-        runRow = y;
-        continue;
-      }
-      if (neckRow < 0 && y > runRow && wRow <= runMax * 0.85) {
-        let rises = false;
-        const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
-        for (let z = y + 1; z <= riseEnd; z++) {
-          if (rowWidth(z) > wRow * 1.08) {
-            rises = true;
-            break;
+    const scanNeckFull = (startY, endY) => {
+      let rMax = 0;
+      let rRow = startY;
+      for (let y = startY; y <= endY; y++) {
+        const wRow = rowWidth(y);
+        if (wRow > rMax) {
+          rMax = wRow;
+          rRow = y;
+          continue;
+        }
+        if (y > rRow && wRow <= rMax * 0.85) {
+          let rises = false;
+          const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
+          for (let z = y + 1; z <= riseEnd; z++) {
+            if (rowWidth(z) > wRow * 1.08) {
+              rises = true;
+              break;
+            }
           }
-        }
-        if (rises) {
-          neckRow = y;
-          break;
+          if (rises) return y;
         }
       }
-    }
+      return -1;
+    };
+    const scanEnd = Math.min(maxY, minY + Math.round(bh * 0.45));
+    const neckRow = scanNeckFull(minY, scanEnd);
     // 找不到颈部收缩（长发遮颈等）时回退为顶部 22% 身高区间（头部区域）
     const headEnd = neckRow >= 0 ? neckRow : Math.min(maxY, minY + Math.round(bh * 0.22));
     let headW = 0;
@@ -695,11 +695,133 @@
         headCx = (rowL[y] + rowR[y]) / 2;
       }
     }
+    // 发色修正：帽子/耳饰等装饰会拉高头顶、撑宽头宽（宽帽檐还会让颈部收缩误判）。
+    // 取头部区域主色为发色，按每行发色像素的最左~最右跨度重算头顶/头宽/头心/颈线
+    // （发丝跨脸颊两侧连续，跨度仍等于真实头宽；异色装饰被自然排除）。
+    // 仅当与全轮廓偏差超阈值时启用，无装饰角色结果不变。
+    let topRow = minY;
+    let outNeck = neckRow;
+    {
+      const zoneEnd = Math.min(maxY, minY + Math.round(bh * 0.4));
+      // 肤色判定（Live2D 皮肤普遍为高明度暖色）：主色统计须排除肤色，
+      // 否则大脸/露胸角色会把皮肤当"发色"，头顶被错误下移到额头
+      const isSkin = (r, g, b) => r >= 180 && r - g >= 20 && g - b >= 10 && b >= 90 && r - b <= 110;
+      const counts = new Map();
+      let zonePx = 0;
+      for (let y = minY; y <= zoneEnd; y++) {
+        const base = y * sw;
+        for (let x = minX; x <= maxX; x++) {
+          const i = (base + x) * 4;
+          if (d[i + 3] <= 16) continue;
+          zonePx++;
+          const br = (d[i] >> 4) << 4;
+          const bg = (d[i + 1] >> 4) << 4;
+          const bb = (d[i + 2] >> 4) << 4;
+          if (isSkin(br, bg, bb)) continue;
+          const key = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4);
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+      }
+      let bestKey = -1;
+      let bestN = 0;
+      counts.forEach((n, k) => {
+        if (n > bestN) {
+          bestN = n;
+          bestKey = k;
+        }
+      });
+      if (bestKey >= 0 && zonePx > 0 && bestN >= zonePx * 0.15) {
+        const hr = ((bestKey >> 8) & 15) * 17;
+        const hg = ((bestKey >> 4) & 15) * 17;
+        const hb = (bestKey & 15) * 17;
+        const thr2 = 110 * 110;
+        const hSpan = new Int16Array(sw);
+        const hL = new Int16Array(sw).fill(-1);
+        const hR = new Int16Array(sw).fill(-1);
+        for (let y = minY; y <= zoneEnd; y++) {
+          const base = y * sw;
+          let l = -1;
+          let r = -1;
+          for (let x = minX; x <= maxX; x++) {
+            const i = (base + x) * 4;
+            if (d[i + 3] <= 16) continue;
+            const dr = d[i] - hr;
+            const dg = d[i + 1] - hg;
+            const db = d[i + 2] - hb;
+            if (dr * dr + dg * dg + db * db <= thr2) {
+              if (l < 0) l = x;
+              r = x;
+            }
+          }
+          if (l >= 0) {
+            hSpan[y] = r - l + 1;
+            hL[y] = l;
+            hR[y] = r;
+          }
+        }
+        let hTop = -1;
+        for (let y = minY; y < zoneEnd; y++) {
+          if (hSpan[y] >= 2 && hSpan[y + 1] >= 2) {
+            hTop = y;
+            break;
+          }
+        }
+        if (hTop >= 0) {
+          // 颈线重扫：收缩看发色跨度（装饰行不算），回升看全轮廓（肩部非发色）
+          let rMax = 0;
+          let rRow = hTop;
+          let neck2 = -1;
+          const end2 = Math.min(maxY, hTop + Math.round(bh * 0.5));
+          for (let y = hTop; y <= end2; y++) {
+            const wHair = hSpan[y];
+            if (wHair > rMax) {
+              rMax = wHair;
+              rRow = y;
+              continue;
+            }
+            // 发饰(与发色相近的发箍/蝴蝶结)会在头顶造成"宽→窄"尖峰：
+            // 要求最宽行已位于发顶下方足够距离，且收缩行后一行仍窄才认定颈线
+            if (y > rRow && rRow - hTop >= Math.max(2, Math.round(bh * 0.04)) && wHair <= rMax * 0.85 && hSpan[y + 1] <= rMax * 0.9) {
+              const wFull = Math.max(1, rowWidth(y));
+              let rises = false;
+              const riseEnd = Math.min(maxY, y + Math.round(bh * 0.12));
+              for (let z = y + 1; z <= riseEnd; z++) {
+                if (rowWidth(z) > wFull * 1.08) {
+                  rises = true;
+                  break;
+                }
+              }
+              if (rises) {
+                neck2 = y;
+                break;
+              }
+            }
+          }
+          const bandEnd = neck2 >= 0 ? neck2 : headEnd;
+          let hW = 0;
+          let hCx = (minX + maxX) / 2;
+          for (let y = hTop; y <= bandEnd; y++) {
+            if (hSpan[y] > hW) {
+              hW = hSpan[y];
+              hCx = (hL[y] + hR[y]) / 2;
+            }
+          }
+          if (hW >= 4 && hTop <= minY + Math.round(bh * 0.25)) {
+            if (hTop > minY && hTop - minY >= Math.max(2, Math.round(bh * 0.05))) topRow = hTop;
+            if (neck2 >= 0 && neck2 > hTop) outNeck = neck2;
+            if (hW <= headW * 0.92) {
+              headW = hW;
+              headCx = hCx;
+            }
+          }
+        }
+      }
+    }
     // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
     // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
-    const headH = neckRow >= 0 ? (neckRow - minY) * ky : 0;
+    const headH = outNeck >= 0 ? Math.max(0, outNeck - topRow) * ky : 0;
     return {
-      top: minY * ky,
+      top: topRow * ky,
       bottom: maxY * ky,
       left: minX * kx,
       right: maxX * kx,
