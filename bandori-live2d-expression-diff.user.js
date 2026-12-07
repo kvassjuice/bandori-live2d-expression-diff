@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.26.0
+// @version      3.27.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1205,7 +1205,11 @@
       avatarMin,
       avatarMax
     );
-    const halfPct = clamp(avatarPct + headPct * 0.55, avatarPct + 3, 82);
+    const halfPct = clamp(
+      avatarPct + headPct * 0.55,
+      Math.max(avatarPct + 8, avatarPct * 1.35),
+      82
+    );
     return {
       // 顶部以真实发顶为准，装饰超出上缘属正常；发顶始终完整保留
       top: topPx * ky,
@@ -1364,14 +1368,13 @@
     return tfState;
   }
 
-  // 把站点变换叠加到取景结果：绕头部锚点缩放。
-  // 站点 X/Y 位移已经包含在源画面里（模型已经被移动），取景层不再重复叠加，
-  // 否则会把人物二次推出画面，出现只剩头部/身体消失的问题。
+  // 把站点变换叠加到取景结果：绕头部锚点缩放、按位移平移。
+  // 模型会先被适配到画布基准，因此这里的 XY/缩放只叠加一次，能真实影响最终截图。
   function applyTfLayer(frame, sil, W, H, allowTf, tf = tfState) {
     if (!frame || !allowTf) return frame;
     const z = clamp(tf.zoom, 0.5, 2);
-    const ox = 0;
-    const oy = 0;
+    const ox = tf.offX;
+    const oy = tf.offY;
     if (Math.abs(z - 1) < 0.005 && !ox && !oy) return frame;
     const sw = Math.max(1, frame.sw);
     const sh = Math.max(1, frame.sh);
@@ -1551,11 +1554,11 @@
       saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
     }
     if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
-    // 模型已完整位于画布内时无需调整，避免无意义的缩放闪烁
-    if (minX >= 0 && minY >= 0 && maxX <= W && maxY <= H) return null;
+    // 始终把完整模型等比放入画布（90% 安全边距）：保证大帽子/长身模型的身体
+    // 也在画布内，站点 XY/缩放不影响取景基准，随后由取景层把用户变换叠加一次。
     const bw = maxX - minX;
     const bh = maxY - minY;
-    const k = Math.min((W * 0.9) / bw, (H * 0.9) / bh);
+    const k = clamp(Math.min((W * 0.9) / bw, (H * 0.9) / bh), 0.2, 1.5);
     if (!(k > 0) || !Number.isFinite(k)) return null;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
