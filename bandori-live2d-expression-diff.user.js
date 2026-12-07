@@ -636,18 +636,24 @@
     let maxY = -1;
     const rowL = new Int16Array(sw).fill(sw);
     const rowR = new Int16Array(sw).fill(-1);
+    // 阈值 8 覆盖发顶半透明像素，但外接框只统计整行 ≥2 个有效像素的行，
+    // 避免画布边缘单像素抗锯齿噪点撑宽轮廓（圣诞装展臂 band 实测 0.996 异常）
+    const rowCnt = new Int16Array(sw);
     for (let y = 0; y < sw; y++) {
       for (let x = 0; x < sw; x++) {
-        // 阈值 8：发顶/发梢边缘为半透明抗锯齿像素，16 会漏掉蓬松发型的穹顶，
-        // 导致 minY 偏低、取景锚点整体下移（幼年体型实测截到颈部）
         if (d[(y * sw + x) * 4 + 3] > 8) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
+          rowCnt[y]++;
           if (x < rowL[y]) rowL[y] = x;
           if (x > rowR[y]) rowR[y] = x;
         }
+      }
+    }
+    for (let y = 0; y < sw; y++) {
+      if (rowCnt[y] >= 2) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (rowL[y] < minX) minX = rowL[y];
+        if (rowR[y] > maxX) maxX = rowR[y];
       }
     }
     if (maxX < 0) return null;
