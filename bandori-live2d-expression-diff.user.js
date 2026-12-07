@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.12.0
+// @version      3.13.0
 // @description  为 live2d.haneoka.org 增加智能匹配与批量导出：智能匹配差分（同姿势不同角度用相近表情、表情全覆盖、表情少时自动放宽复用且不会无表情可用）、按范围下载（当前动作×当前表情/全部表情、全部动作×当前表情、全部×全部）、无表情模型按姿势截图、缩略图网格预览（浅色卡片+文件名标签，点击预览/下载单帧）、选择角色/服装批量下载（按 角色/服装 两级目录）、自定义尺寸（默认250×250，另有200/250/300/400预设）、头像（头宽约占画面69.5%）/半身（头宽约占画面53.6%）/全身（头顶到脚底约占画面高度97%）/自定义按头顶到脚底比例截取（顶部留白0.5%）与水平/垂直镜像、固定构图自动按模型完整轮廓适配画布（站点缩放/偏移不会造成肢体裁切）、构图预览实时跟随参数变化并与导出共用同一渲染管线（常规尺寸像素一致）、高质量缩放、后台标签页持续生成、暂停/继续（断点恢复）与终止（自动导出已生成部分）；生成失败的模型可自动重试（最多3次，可开关）或手动重试并加入打包队列，也可直接打包；操作失败提示旁提供一键重试。快速生成等待默认 0.01 秒（0.001–10 秒）。默认打包 ZIP 与快速生成。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -728,11 +728,11 @@
   // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），
   // 与参考图像素拟合结果一致（头像 s=4.49、半身 s=4.18 均可复现）。
   // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线；
-  // 半身：头宽约占画面 53.6%，头顶留白 0.8%，截至腰胯；
+  // 半身：头宽约占画面 53.6%，头顶留白 0.5%，截至腰胯；
   // 全身：头顶到脚底约占画面高度 97%，身体水平居中。
   // 自定义仍按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.005;
-  const HALF_TOP_MARGIN = 0.008;
+  const HALF_TOP_MARGIN = 0.005;
   const HEAD_TARGET = 0.536;
   const AVATAR_HEAD_TARGET = 0.695;
   // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
@@ -1121,6 +1121,7 @@
   let composePreviewRaf = 0;
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
   let captureInFlight = 0;
+  let ssInFlight = 0; // 超采样互斥：并发截图时只允许一个 bump，避免恢复值被嵌套污染
 
   // 输出尺寸/窗口尺寸未变时跳过 DOM 读写，供实时循环逐帧调用不触发布局
   let previewSizeSig = '';
@@ -1283,12 +1284,73 @@
       const ctx = out.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
-      const vw = view.width || app.renderer.width || 400;
-      const vh = view.height || app.renderer.height || 400;
-      if (vw <= 0 || vh <= 0) return null;
+      const vw0 = view.width || app.renderer.width || 400;
+      const vh0 = view.height || app.renderer.height || 400;
+      if (vw0 <= 0 || vh0 <= 0) return null;
 
-      const sil = autoZoom ? measureHeadRect(view) : null;
-      renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, state.backgroundColor);
+      // 超采样截图：头像/半身取景会把站点画布像素放大 4-6 倍直接 blit 必然发糊。
+      // 先估算取景放大率 s，临时把 WebGL 渲染分辨率提升到 s×（上限 4× 原分辨率、画布 2048px），
+      // 让输出像素尽量对应真实源像素，截完立即恢复原分辨率与画布尺寸。
+      let vw = vw0;
+      let vh = vh0;
+      let sil = autoZoom ? measureHeadRect(view) : null;
+      const renderer = app.renderer;
+      let restoreSS = null;
+      if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
+        try {
+          const fd0 = buildFrameDraw(view, vw0, vh0, sil, W, H, mode, ratio);
+          const sEst = fd0 ? fd0.dw / vw0 : 1;
+          if (sEst > 1.05 && sEst < 64) {
+            // resize 参数是逻辑尺寸（autoDensity 与否都适用），必须用 screen 尺寸而非 clientWidth
+            const scr = app.screen || renderer.screen || null;
+            const lw = Math.max(1, Math.round(Number(scr && scr.width) || vw0 / Math.max(1e-6, renderer.resolution)));
+            const lh = Math.max(1, Math.round(Number(scr && scr.height) || vh0 / Math.max(1e-6, renderer.resolution)));
+            if (lw > 0 && lh > 0) {
+              const origRes = renderer.resolution;
+              const wantPx = Math.min(vw0 * sEst, vw0 * 4, 2048 * (vw0 / lw));
+              const res2 = origRes * Math.max(1, wantPx / vw0);
+              if (res2 > origRes * 1.05) {
+                ssInFlight = 1;
+                restoreSS = () => {
+                  try {
+                    renderer.resolution = origRes;
+                    renderer.resize(lw, lh);
+                  } catch {
+                    /* 忽略恢复异常 */
+                  }
+                  ssInFlight = 0;
+                };
+                renderer.resolution = res2;
+                renderer.resize(lw, lh);
+                if (Math.abs((view.width || 0) - Math.round(lw * res2)) > 4) {
+                  // bump 未按预期生效（渲染器行为异常），放弃超采样并还原
+                  restoreSS();
+                  restoreSS = null;
+                } else {
+                  forceRender(app);
+                  vw = view.width || vw0;
+                  vh = view.height || vh0;
+                  if (autoZoom) sil = measureHeadRect(view);
+                }
+              }
+            }
+          }
+        } catch {
+          /* 超采样失败不影响截图；若已 bump 则由 finally 恢复 */
+          if (restoreSS) {
+            restoreSS();
+            restoreSS = null;
+          }
+        }
+      }
+      try {
+        renderFrameTo(ctx, view, vw, vh, sil, W, H, mode, ratio, state.backgroundColor);
+      } finally {
+        if (restoreSS) {
+          restoreSS();
+          restoreSS = null;
+        }
+      }
 
       restoreFit();
       return await new Promise((resolve) => {
