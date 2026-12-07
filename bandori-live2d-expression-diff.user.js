@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.4
+// @version      3.16.5
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -999,17 +999,17 @@
   // 固定构图按参考图取景比例严格执行。取景锚定「真实头宽」——
   // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），
   // 与参考图像素拟合结果一致（头像 s=4.49、半身 s=4.18 均可复现）。
-  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线；
-  // 半身：头宽约占画面 53.6%，头顶留白 0.5%，截至腰胯；
-  // 全身：头顶到脚底约占画面高度 97%，身体水平居中。
+  // 头像：头宽约占画面 66%，头顶留白 0.5%，截至胸口（参考图一）；
+  // 胸像：头宽约占画面 51.7%，头顶留白 0.5%，截至胸部/上腹（参考图二）；
+  // 半身（全身）：头顶到脚底约占画面高度 97%，身体水平居中（参考图三）。
   // 自定义仍按头顶→脚底的身高比例截取。
   const TOP_MARGIN = 0.005;
   const HALF_TOP_MARGIN = 0.005;
-  const HEAD_TARGET = 0.536;
-  const AVATAR_HEAD_TARGET = 0.695;
+  const HEAD_TARGET = 0.517;
+  const AVATAR_HEAD_TARGET = 0.66;
   // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
-  const HEAD_H_TARGET = 0.484;
-  const AVATAR_HEAD_H_TARGET = 0.673;
+  const HEAD_H_TARGET = 0.467;
+  const AVATAR_HEAD_H_TARGET = 0.638;
   const FULL_FILL = 0.97;
   let composeMode = 'half'; // 'avatar' | 'half' | 'full' | 'custom'
   // 各模式的截取比例（真实物理比例 = 可见身高占「头顶→脚底」全身高的百分比）。
@@ -1152,9 +1152,11 @@
     if (mode === 'avatar') {
       return frameAdjustable(vw, vh, sil, W, H, AVATAR_HEAD_TARGET, AVATAR_HEAD_H_TARGET, TOP_MARGIN, ratio);
     }
-    // 全身像（参考图三）：人物完整保留，高度约占画面 97%
+    // 全身像（参考图三）：100% 时人物完整保留（高度约占画面 97%）；
+    // 拖动比例条低于 100% 时按身高比例从头顶往下截取（与自定义一致）
     if (mode === 'full') {
-      return frameFull(vw, vh, sil, W, H);
+      const rFull = ratio === null || ratio === undefined ? 100 : Number(ratio);
+      if (!Number.isFinite(rFull) || rFull >= 100) return frameFull(vw, vh, sil, W, H);
     }
     // 自定义 100% 与全身像完全一致，避免两种模式在同一比例下出现位置/尺寸偏差
     if (mode === 'custom' && Number(ratio) >= 100) {
@@ -1172,8 +1174,7 @@
   }
 
   function composeRatioValue() {
-    // 头像 / 半身 / 自定义共用「真实物理比例」拖动条；全身固定 100%
-    if (composeMode === 'full') return 100;
+    // 四种模式共用「真实物理比例」拖动条（全身像 100% = 完整人物，往下拖按比例截取）
     const v = parseFloat(ui.composeRatio && ui.composeRatio.value);
     if (Number.isFinite(v)) return clamp(v, 0, 100);
     return composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode] || 50;
@@ -1281,6 +1282,32 @@
   // 站点视图可能被放大或偏移，固定构图直接截取会裁到肢体。
   // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含 10% 安全边距），
   // 结束后立即恢复站点原状；返回恢复函数，失败时返回 null。
+  //
+  // 站点「变换」面板（偏移/缩放/旋转）必须原样作用于预览、缩略图与成图：
+  // 监听站点面板上的 input 事件（插件自身的控件在 shadow DOM 内，事件会被重定向，
+  // 不会误判）。一旦用户手动调过变换，就不再整体重排模型，避免抵消用户的调整。
+  let userTfTouched = false;
+  let fitActive = 0;
+  try {
+    document.addEventListener(
+      'input',
+      (e) => {
+        const el = e.target;
+        if (!el || !el.tagName || String(el.tagName).toLowerCase() !== 'input') return;
+        let n = el.parentElement;
+        for (let i = 0; i < 4 && n; i++, n = n.parentElement) {
+          if (n.querySelector && n.querySelector('span[title]')) {
+            userTfTouched = true;
+            return;
+          }
+        }
+      },
+      true
+    );
+  } catch {
+    /* 忽略 */
+  }
+
   function fitModelsToStage(app, state) {
     const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
     const list = (models || []).filter((m) => m && m.scale && m.position && typeof m.getBounds === 'function');
@@ -1308,6 +1335,8 @@
       saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
     }
     if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
+    // 用户用站点「变换」面板调过 → 尊重其视图，不再整体缩放/居中
+    if (fitActive === 0 && userTfTouched) return null;
     // 模型已完整位于画布内时无需调整，避免无意义的缩放闪烁
     if (minX >= 0 && minY >= 0 && maxX <= W && maxY <= H) return null;
     const bw = maxX - minX;
@@ -1318,6 +1347,8 @@
     const cy = (minY + maxY) / 2;
     const dx = W / 2 - cx;
     const dy = H / 2 - cy;
+    fitActive++;
+    let restored = false;
     for (const s of saved) {
       try {
         s.m.scale.set(s.sx * k, s.sy * k);
@@ -1327,6 +1358,9 @@
       }
     }
     return () => {
+      if (restored) return;
+      restored = true;
+      fitActive = Math.max(0, fitActive - 1);
       for (const s of saved) {
         try {
           s.m.scale.set(s.sx, s.sy);
@@ -1378,9 +1412,10 @@
       });
     }
     if (ui.composeRatio) {
-      const r = composeMode === 'full' ? 100 : composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode];
+      const r = composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode];
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
-      ui.composeRatio.disabled = !zoomOn || composeMode === 'full';
+      // 全身像同样允许拖动比例（往下拖按身高比例截取，100% 即完整人物）
+      ui.composeRatio.disabled = !zoomOn;
       if (ui.composeRatioVal) ui.composeRatioVal.textContent = `${Math.round(r)}%`;
     }
   }
@@ -1427,8 +1462,32 @@
           return;
         }
         const need = dwPx > pvSS.origW * 1.05 && dwPx < pvSS.origW * 64;
-        if (!need) pvSSRestore(); // 取景不再需要放大（如切全身/输出变小）时恢复
-        return; // 已处于放大状态，倍率变化不重复 resize
+        if (!need) {
+          pvSSRestore(); // 取景不再需要放大（如切全身/输出变小）时恢复
+          return;
+        }
+        // 拖动比例条时放大倍率会持续变大：同步抬高渲染分辨率，
+        // 否则一直沿用第一次的 bump 倍率，画面会越拖越糊
+        const sEstNow = dwPx > 0 ? dwPx / Math.max(1, view.width || 400) : 1;
+        const wantRes = pvSS.origRes * Math.min(Math.max(1, sEstNow), 4, 2048 / pvSS.lw);
+        if (wantRes > renderer.resolution * 1.15) {
+          ssInFlight = 1;
+          try {
+            renderer.resolution = wantRes;
+            renderer.resize(pvSS.lw, pvSS.lh);
+            if (Math.abs((view.width || 0) - Math.round(pvSS.lw * wantRes)) > 6) {
+              renderer.resolution = pvSS.origRes;
+              renderer.resize(pvSS.lw, pvSS.lh);
+              pvSS = null;
+              pvSSCooldownUntil = Date.now() + 4000;
+              return;
+            }
+            forceRender(app);
+          } finally {
+            ssInFlight = 0;
+          }
+        }
+        return; // 已处于放大状态且倍率足够，不重复 resize
       }
       const baseW = view.width || 400;
       if (baseW >= 768) return; // 画布已是高清 backing（HiDPI），再放大反而破坏渲染对齐，无需 bump
@@ -4432,9 +4491,9 @@
           </div>
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
-              <button type="button" data-mode="avatar" title="头宽约 70%、截到胸口；比例条按真实身高微调">头像</button>
-              <button type="button" data-mode="half" class="on" title="默认：头宽约 54%、截到腰胯；比例条按真实身高微调">半身像</button>
-              <button type="button" data-mode="full" title="自动适配完整人物，身高约占 97%">全身像</button>
+              <button type="button" data-mode="avatar" title="头宽约 66%、截到胸口；比例条按真实身高微调">头像</button>
+              <button type="button" data-mode="half" class="on" title="默认：头宽约 52%、截到胸部；比例条按真实身高微调">胸像</button>
+              <button type="button" data-mode="full" title="完整人物，身高约占 97%；比例条往下拖动可裁剪">半身像</button>
               <button type="button" data-mode="custom" title="按头顶→脚底比例截取">自定义</button>
             </div>
             <label class="compose-range" title="可见身高占全身高（头顶→脚底）的百分比；默认位置即标准取景">
