@@ -1,7 +1,7 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.19.0
+// @version      3.20.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -985,20 +985,27 @@
           if ((best.shapeOk || faceNeckCap >= 0) && Math.abs(res.hW - headW) > headW * 0.08) headW = res.hW;
         }
       }
-      // 水平锚点=人物本体中轴：颈部中心、躯干段逐行中线中位数、包围盒中心
-      // 三者取中位数。任一估计被歪帽、侧扫刘海、单臂姿势带偏时，中位数仍稳定。
+      // 水平锚点=人物本体中轴：优先下半身（腿/裙摆）逐行中线中位数，
+      // 不受帽子、抬手、侧扫刘海影响；下半身不可用时回退颈部/躯干/包围盒中位数。
       const rowC = (y) => (rowL[y] >= 0 ? (rowL[y] + rowR[y]) / 2 : null);
+      const axisMedian = (y0, y1) => {
+        const cs = [];
+        for (let y = Math.max(minY, y0); y <= Math.min(maxY, y1); y++) {
+          const c = rowC(y);
+          if (c != null) cs.push(c);
+        }
+        if (!cs.length) return null;
+        cs.sort((a, b) => a - b);
+        return cs[Math.floor(cs.length / 2)];
+      };
+      const lowerCx = axisMedian(minY + Math.round(bh * 0.65), minY + Math.round(bh * 0.95));
+      const torsoCx = axisMedian(minY + Math.round(bh * 0.35), minY + Math.round(bh * 0.75));
       const neckY = neckRow >= 0 ? neckRow : headEnd;
       const neckCx = rowC(neckY) != null ? rowC(neckY) : (minX + maxX) / 2;
-      const torsoCs = [];
-      for (let y = minY + Math.round(bh * 0.35); y <= minY + Math.round(bh * 0.75); y++) {
-        const c = rowC(y);
-        if (c != null) torsoCs.push(c);
-      }
-      torsoCs.sort((a, b) => a - b);
-      const torsoCx = torsoCs.length ? torsoCs[Math.floor(torsoCs.length / 2)] : (minX + maxX) / 2;
       const bboxCx = (minX + maxX) / 2;
-      headCx = [neckCx, torsoCx, bboxCx].sort((a, b) => a - b)[1];
+      headCx = lowerCx != null
+        ? lowerCx
+        : [neckCx, torsoCx != null ? torsoCx : bboxCx, bboxCx].sort((a, b) => a - b)[1];
     }
     // 头高（头顶→颈部收缩）：颈线不可用时回退头高带（头顶+22% 身高）。
     // 仅当发色候选"形状未通过"却仍被采纳时，才用头高比例兜底回退——
@@ -1029,25 +1036,49 @@
     for (let y = bodyStart; y <= maxY; y++) {
       if (rowR[y] >= 0) bodyW = Math.max(bodyW, rowR[y] - rowL[y] + 1);
     }
-    // 头像/胸像标准比例：肩膀行（颈线以下轮廓首次明显变宽）与胸腹交界
-    // （肩下约 0.55 头高）。两者均以发顶为起点、全身高为分母，供统一滑条使用。
-    const neckY0 = outNeck >= 0 ? outNeck : headEnd;
-    const neckW0 = Math.max(1, rowWidth(neckY0));
+    // 头像/胸像标准比例：颈线取头部区间内最窄行（大帽檐比脖子宽，不会成为最窄行），
+    // 肩膀从颈线下 2% 身高开始找；胸腹交界取肩下约 0.55 头高。
+    const headBandEnd = outNeck >= 0
+      ? outNeck
+      : Math.min(maxY, topRow + Math.round(bh * 0.22));
+    let neckRowBest = Math.max(topRow + 2, Math.min(maxY, headBandEnd));
+    let neckW0 = Infinity;
+    const neckScanTop = Math.min(neckRowBest - 1, topRow + Math.max(2, Math.round(bh * 0.04)));
+    const neckScanEnd = Math.min(maxY, headBandEnd + Math.round(bh * 0.06));
+    for (let y = Math.max(minY, neckScanTop); y <= neckScanEnd; y++) {
+      const wRow = rowWidth(y);
+      if (wRow > 0 && wRow < neckW0) {
+        neckW0 = wRow;
+        neckRowBest = y;
+      }
+    }
+    if (!Number.isFinite(neckW0)) neckW0 = Math.max(1, headW * 0.4);
     let shoulderY = -1;
-    const shEnd = Math.min(maxY, neckY0 + Math.round(bh * 0.2));
-    for (let y = neckY0 + 1; y <= shEnd; y++) {
-      if (rowWidth(y) >= neckW0 * 1.3) {
+    const shStart = Math.min(maxY, neckRowBest + Math.max(1, Math.round(bh * 0.02)));
+    const shEnd = Math.min(maxY, shStart + Math.round(bh * 0.2));
+    for (let y = shStart; y <= shEnd; y++) {
+      if (rowWidth(y) >= neckW0 * 1.4) {
         shoulderY = y;
         break;
       }
     }
-    if (shoulderY < 0) shoulderY = Math.min(maxY, neckY0 + Math.round(bh * 0.06));
+    if (shoulderY < 0) shoulderY = Math.min(maxY, shStart + Math.round(bh * 0.05));
     const personRows = Math.max(1, maxY - topPx + 1);
-    const headPct = (headHS / personRows) * 100;
+    // 头高估计取「发顶→颈线」与「头宽×0.95」的较大值：
+    // 大帽子/长发会让颈线误判偏高，用头宽兜底，避免头像比例被压到只截到额头。
+    const headEst = Math.max(
+      (Math.max(1, headHS) / personRows) * 100,
+      (Math.max(1, headW) / personRows) * 95
+    );
+    const headPct = Math.min(25, headEst);
+    // 硬性下限：至少包含发顶到颈线，并按 1.35 头高兜底，绝不裁头/裁脸
+    const headFloor = ((neckRowBest + Math.max(1, Math.round(bh * 0.01)) - topPx) / personRows) * 100;
+    const avatarMin = Math.max(12, headFloor, headEst * 1.35);
+    const avatarMax = Math.min(62, Math.max(avatarMin + 4, headEst * 2));
     const avatarPct = clamp(
       ((shoulderY + Math.max(1, Math.round(bh * 0.01)) - topPx) / personRows) * 100,
-      Math.max(12, headPct * 1.35),
-      60
+      avatarMin,
+      avatarMax
     );
     const halfPct = clamp(avatarPct + headPct * 0.55, avatarPct + 3, 82);
     return {
@@ -1089,6 +1120,7 @@
   let composeRatioState = COMPOSE_RATIO_STD.half;
   let ratioUserSet = false;
   let lastSil = null;
+  let lastPresetModel = '';
 
   // 当前模型下该模式的标准比例
   function presetRatioForMode(mode, sil) {
@@ -1711,6 +1743,13 @@
         sil = measureHeadRect(view);
         lastSil = sil;
       }
+      // 切换模型/服装：滑条重置为新模型的标准值，避免沿用上一个模型的数值
+      const modelKey = state && state.selectedModel ? state.selectedModel : '';
+      if (modelKey && modelKey !== lastPresetModel) {
+        lastPresetModel = modelKey;
+        ratioUserSet = false;
+        composeRatioState = presetRatioForMode(composeMode, sil);
+      }
       const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, currentRatioFor(sil), state.backgroundColor);
       if (!draw) return centerText('无法测量构图');
       // 非自定义模式且用户未拖动：滑条跟随当前模型的标准值（换模型自动更新）
@@ -1777,6 +1816,13 @@
       let vw = vw0;
       let vh = vh0;
       let sil = autoZoom ? measureHeadRect(view) : null;
+      // 切换模型/服装：非自定义模式重置为新模型的标准值，批量生成逐模型自适应
+      const modelKey = state && state.selectedModel ? state.selectedModel : '';
+      if (modelKey && modelKey !== lastPresetModel) {
+        lastPresetModel = modelKey;
+        ratioUserSet = false;
+        composeRatioState = presetRatioForMode(mode, sil);
+      }
       const ratio = currentRatioFor(sil);
       const renderer = app.renderer;
       let restoreSS = null;
