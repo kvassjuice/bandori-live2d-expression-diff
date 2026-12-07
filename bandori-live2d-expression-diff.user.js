@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.16.6
+// @version      3.16.7
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1118,7 +1118,9 @@
     // 所有角色在同一模式下取到的部位一致（不会因发量差异而变松变紧）
     const v = clamp(r / 100, 0.06, 1.2);
     if (!(sil.h > 0)) return std;
-    const s = clamp(H / (sil.h * v), 0.02, 32);
+    // 安全护栏：相对标准取景限制在 0.35×~2.5×，任何异常比例值都不会造成暴走放大
+    const sStd = std.dw / vw;
+    const s = clamp(H / (sil.h * v), sStd * 0.2, sStd * 4);
     const dx = W / 2 - s * sil.headCx;
     const dy = H * topFrac - s * sil.top;
     return { sx: 0, sy: 0, sw: vw, sh: vh, dx, dy, dw: vw * s, dh: vh * s };
@@ -1423,7 +1425,14 @@
       });
     }
     if (ui.composeRatio) {
-      const r = composeRatioByMode[composeMode] != null ? composeRatioByMode[composeMode] : COMPOSE_RATIO_STD[composeMode];
+      // 未手动拖动过的模式固定显示参考图标准比例（23%/31%/100%），
+      // 不再显示随测量结果漂移的值，避免"比例条数值乱跳"的错觉
+      const r =
+        composeMode !== 'custom' && !composeRatioTouched[composeMode]
+          ? COMPOSE_RATIO_STD[composeMode]
+          : composeRatioByMode[composeMode] != null
+            ? composeRatioByMode[composeMode]
+            : COMPOSE_RATIO_STD[composeMode];
       if (document.activeElement !== ui.composeRatio) ui.composeRatio.value = String(r);
       // 全身像同样允许拖动比例（往下拖按身高比例截取，100% 即完整人物）
       ui.composeRatio.disabled = !zoomOn;
