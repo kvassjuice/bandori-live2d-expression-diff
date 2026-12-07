@@ -7,3 +7,6 @@ ournotes角色立绘/
 # 发布产物
 *.zip
 release/
+
+# 与本项目无关的本地资料
+*.pdf
