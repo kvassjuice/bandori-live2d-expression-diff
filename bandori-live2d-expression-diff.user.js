@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.1
+// @version      3.30.2
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -930,7 +930,9 @@
       const hairMx = Math.max(hr, hg, hb);
       const hairSat = hairMx > 0 ? (hairMx - Math.min(hr, hg, hb)) / hairMx : 0;
       const useHue = hairSat >= 0.08;
+      const neutralHair = hairSat < 0.08;
       const hairHue = rgbHue(hr, hg, hb);
+      const hairY = 0.299 * hr + 0.587 * hg + 0.114 * hb;
       // 每行记录两个量：
       //   hairSpan = 最左→最右的覆盖宽度（含左右两侧发束，供头宽/侧发判据）；
       //   hairRun  = 最长连续段宽度（过滤帽檐高光/描边等孤立点，供发顶判定）。
@@ -957,6 +959,18 @@
                 const pmx = Math.max(pr, pg, pb);
                 const psat = pmx > 0 ? (pmx - Math.min(pr, pg, pb)) / pmx : 0;
                 hit = psat >= 0.06 && hueDist(rgbHue(pr, pg, pb), hairHue) <= 40;
+              }
+            } else if (neutralHair) {
+              // 银白/浅灰发的主色取自阴影发丝，头顶高光会亮出 60~80 级；
+              // 对低饱和发色额外按亮度容差纳入中性高光，避免把头顶发丝截掉。
+              const pr = d[i];
+              const pg = d[i + 1];
+              const pb = d[i + 2];
+              const pmx = Math.max(pr, pg, pb);
+              const psat = pmx > 0 ? (pmx - Math.min(pr, pg, pb)) / pmx : 0;
+              if (psat <= 0.15) {
+                const py = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                if (py >= hairY * 0.55 && py <= hairY * 1.35) hit = true;
               }
             }
           }
@@ -1041,12 +1055,13 @@
       const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
       const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
       avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 10, 55);
-      // 胸像稳定在 31%~33%：正常头身比（脸高占身高 14%~28%）的模型不要偏离，
-      // 只有过高/过矮等极端比例才保留按脸框算出的值，避免截到腰胯或截断胸口。
+      // 正常头身比（脸高占身高 14%~25%）的模型：头像 19%~24%、胸像 29%~34%，
+      // 避免大帽子/动作测量把比例带偏；只有过高/过矮等极端模型才保留计算值。
       const halfMeasured = ((halfBottom - topRow) / personH) * 100;
       const headPctOfBody = headHairS / personH;
-      if (headPctOfBody >= 0.14 && headPctOfBody <= 0.28 && avatarPct <= 28) {
-        halfPct = clamp(halfMeasured, 31, 33);
+      if (headPctOfBody >= 0.14 && headPctOfBody <= 0.25) {
+        avatarPct = clamp(avatarPct, 19, 24);
+        halfPct = clamp(halfMeasured, 29, 34);
       } else {
         halfPct = clamp(halfMeasured, avatarPct + 6, 88);
       }
