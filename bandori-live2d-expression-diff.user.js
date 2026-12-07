@@ -638,7 +638,9 @@
     const rowR = new Int16Array(sw).fill(-1);
     for (let y = 0; y < sw; y++) {
       for (let x = 0; x < sw; x++) {
-        if (d[(y * sw + x) * 4 + 3] > 16) {
+        // 阈值 8：发顶/发梢边缘为半透明抗锯齿像素，16 会漏掉蓬松发型的穹顶，
+        // 导致 minY 偏低、取景锚点整体下移（幼年体型实测截到颈部）
+        if (d[(y * sw + x) * 4 + 3] > 8) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -651,9 +653,6 @@
     if (maxX < 0) return null;
     const kx = view.width / sw;
     const ky = view.height / sw;
-    // 源图裁切标记：轮廓触及画布上/下缘说明头顶或脚底已被站点画布裁掉
-    // （用户在站点「变换」面板放大时常见），物理比例不可用，取景回退头部锚定
-    const clipped = minY <= 1 || maxY >= sw - 2;
     // 头宽测量：从头顶向下扫描行宽曲线，追踪头部最宽点（脸颊/发梢），
     // 遇到"颈部收缩"（宽度≤最宽 85% 且随后回升进入肩部）即截断头部区间。
     // 旧法直接取顶部 30% 区间最大宽，会把肩/手臂宽度误当头宽，
@@ -965,6 +964,10 @@
       // 水平锚点=人物本体中轴（脸部中心）：歪戴的南瓜帽等会把发色跨度中点
       // 带偏，导致人物整体偏离中轴线；装饰可超出画面左右缘，本体不许偏
       if (faceCx >= 0) headCx = faceCx;
+      // 头顶硬校验：真实发顶不可能低于脸部上缘（刘海盖在额头之上）。
+      // 幼年体型等「发梢垂胸占比大」的模型会把胸侧发梢误判为发顶，
+      // 导致取景锚到颈部、截图跑去截身子——此时回退全轮廓顶（偏高安全）
+      if (skN >= 30 && fTop >= 0 && topRow > fTop) topRow = minY;
     }
     // 头高（头顶→颈部收缩）：与头宽误差方向相反（发梢使头宽偏大、
     // 采样使头高偏小），取景缩放取两者几何平均可显著降低量化偏差
@@ -981,7 +984,8 @@
       headW: Math.max(1, headW) * kx,
       headH,
       headCx: headCx * kx,
-      clipped,
+      // 由调用方按 fitClipState 赋值：仅当用户手动变换导致源图越界裁切时为 true
+      clipped: false,
       // 逐行轮廓采样：供头像肩线与按比例截取时计算取景宽度
       sample: {
         sw,
@@ -999,14 +1003,12 @@
 
   // 固定构图按参考图取景比例严格执行。取景锚定「真实头宽」——
   // 头宽由颈部收缩检测得出（头顶→脸颊/发梢最宽，不含肩臂），与参考图像素拟合结果一致。
-  // 头像：头宽约占画面 69.5%，头顶留白 2%，截至胸口/肩线（参考图二）；
-  // 半身：头宽约占画面 49%，头顶留白 2%，截至腰胯（参考图三）；
+  // 头像：头宽约占画面 69.5%，头顶留白 0.5%，截至胸口/肩线（参考图二）；
+  // 半身：头宽约占画面 49%，头顶留白 0.5%，截至腰胯（参考图三）；
   // 全身：头顶到脚底约占画面高度 97%，身体水平居中。
   // 自定义仍按头顶→脚底的身高比例截取。
-  // 顶部留白取 2%：为高发髻/蓬松发型/高马尾等极端发型预留冗余，
-  // 发顶测量轻微偏低时头顶仍完整在框内；仅作用于顶部，左/右/底部逻辑不变。
-  const TOP_MARGIN = 0.02;
-  const HALF_TOP_MARGIN = 0.02;
+  const TOP_MARGIN = 0.005;
+  const HALF_TOP_MARGIN = 0.005;
   const HEAD_TARGET = 0.49;
   const AVATAR_HEAD_TARGET = 0.695;
   // 头高目标（头顶→颈部收缩 占画面比例），与头宽目标几何平均使用
@@ -1309,6 +1311,10 @@
       Math.abs((m.rotation || 0) - b.r) > e;
   }
 
+  // 源图裁切标记：用户手动放大导致轮廓超出站点画布（fit 只平移不缩放）时为 true，
+  // 此时全身高不可测，物理比例不可用，取景回退头部锚定标准
+  let fitClipState = false;
+
   function fitModelsToStage(app, state) {
     const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
     const list = (models || []).filter((m) => m && m.scale && m.position && typeof m.getBounds === 'function');
@@ -1335,11 +1341,11 @@
       maxY = Math.max(maxY, b.y + b.height);
       saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y, tf: userTransformed(m) });
     }
-    if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
+    if (!saved.length || !(maxX > minX) || !(maxY > minY)) { fitClipState = false; return null; }
     // 模型已完整位于画布内、且头顶上方仍留 ≥3% 画布高冗余时无需调整；
     // 头顶贴近画布上缘（<3%）说明发顶可能已被站点画布裁掉或贴边，
     // 必须继续走整体缩放/居中把头顶拉回画布内（仅收紧顶部方向，其余边不变）
-    if (minX >= 0 && minY >= H * 0.03 && maxX <= W && maxY <= H) return null;
+    if (minX >= 0 && minY >= H * 0.03 && maxX <= W && maxY <= H) { fitClipState = false; return null; }
     const bw = maxX - minX;
     const bh = maxY - minY;
     // 与「整体缩放居中」的旧保护区分三种情况：
@@ -1351,6 +1357,7 @@
     //    防止站点默认视图或用户放大裁掉肢体。
     const needFullBody = composeMode === 'full' || (composeMode === 'custom' && Number(composeRatioValue()) >= 100);
     const userTf = saved.some((s) => s.tf) && !needFullBody;
+    fitClipState = userTf && (minX < 0 || minY < 0 || maxX > W || maxY > H);
     if (bw <= W && bh <= H || userTf) {
       const topMin = H * 0.03;
       let dx = 0;
@@ -1646,6 +1653,7 @@
       // 预览 rAF 可能早于站点 ticker 渲染，测量/取景前强制渲染（含 fit 后的舞台）保证读到有效帧
       forceRender(app);
       let sil = measureHeadRect(view);
+      if (sil) sil.clipped = fitClipState;
       lastSil = sil;
       const vw0 = view.width || 400;
       const vh0 = view.height || 400;
@@ -1656,6 +1664,7 @@
       const vh = view.height || 400;
       if (vw !== vw0 || vh !== vh0) {
         sil = measureHeadRect(view);
+        if (sil) sil.clipped = fitClipState;
         lastSil = sil;
       }
       const draw = renderFrameTo(ctx, view, vw, vh, sil, W, H, composeMode, composeRatioValue(), state.backgroundColor);
@@ -1716,6 +1725,7 @@
       let vw = vw0;
       let vh = vh0;
       let sil = autoZoom ? measureHeadRect(view) : null;
+      if (sil) sil.clipped = fitClipState;
       const renderer = app.renderer;
       let restoreSS = null;
       if (ssInFlight === 0 && renderer && typeof renderer.resolution === 'number' && typeof renderer.resize === 'function') {
@@ -1752,7 +1762,7 @@
                   forceRender(app);
                   vw = view.width || vw0;
                   vh = view.height || vh0;
-                  if (autoZoom) sil = measureHeadRect(view);
+                  if (autoZoom) { sil = measureHeadRect(view); if (sil) sil.clipped = fitClipState; }
                 }
               }
             }
