@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.24.0
+// @version      3.25.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -724,6 +724,7 @@
     let hairTrusted = false;
     let hairShapeOk = false;
     let hairColor = null;
+    let topHairColor = null;
     let outNeck = neckRow;
     let faceNeckCap = -1;
     let faceTopRow = -1;
@@ -784,6 +785,61 @@
           // 三者中位数决定，避免侧扫刘海或耳饰把肤色盒带偏（圣诞装实测偏移 16px）
           // 脸盒高度合理（≤25% 身高）时才给出颈线封顶，防止胸口皮肤劫持脸盒
           if (fh <= Math.round(bh * 0.25)) faceNeckCap = fBot + Math.round(bh * 0.04);
+        }
+      }
+      // 顶部分析用发色种子：取下半张脸两侧的非肤色主色（左右均衡、优先非白）。
+      // 帽子通常在额头以上，下颌两侧主要是头发；只用于发顶扫描，不影响头宽。
+      if (skN >= 30 && fBot - fTop >= 8 && fR > fL) {
+        const fh = fBot - fTop;
+        const fw = fR - fL;
+        const pad = Math.max(3, Math.round(fw * 0.35));
+        const y0 = fTop + Math.round(fh * 0.5);
+        const y1 = fBot;
+        const sideCounts = (left) => {
+          const m = new Map();
+          for (let y = y0; y <= y1; y++) {
+            const xa = left ? Math.max(minX, fL - pad) : Math.min(maxX, fR + 2);
+            const xb = left ? Math.max(minX, fL - 2) : Math.min(maxX, fR + pad);
+            for (let x = xa; x <= xb; x++) {
+              const i = (y * sw + x) * 4;
+              if (d[i + 3] <= 16) continue;
+              if (isSkin(d[i], d[i + 1], d[i + 2])) continue;
+              const key = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4);
+              m.set(key, (m.get(key) || 0) + 1);
+            }
+          }
+          return m;
+        };
+        const L = sideCounts(true);
+        const R = sideCounts(false);
+        let bestKey = null;
+        let bestScore = -1;
+        let bestTotal = 0;
+        let nonWhiteKey = null;
+        let nonWhiteScore = -1;
+        let nonWhiteTotal = 0;
+        const nearWhiteKey = (k) => ((k >> 8) & 15) >= 14 && ((k >> 4) & 15) >= 14 && (k & 15) >= 14;
+        for (const k of new Set([...L.keys(), ...R.keys()])) {
+          const l = L.get(k) || 0;
+          const r = R.get(k) || 0;
+          const score = Math.min(l, r) * 2 + l + r;
+          if (score > bestScore) {
+            bestScore = score;
+            bestKey = k;
+            bestTotal = l + r;
+          }
+          if (!nearWhiteKey(k) && score > nonWhiteScore) {
+            nonWhiteScore = score;
+            nonWhiteKey = k;
+            nonWhiteTotal = l + r;
+          }
+        }
+        if (bestKey != null && nearWhiteKey(bestKey) && nonWhiteKey != null && nonWhiteTotal >= 8 && nonWhiteScore >= bestScore * 0.15) {
+          bestKey = nonWhiteKey;
+          bestTotal = nonWhiteTotal;
+        }
+        if (bestKey != null && bestTotal >= 8) {
+          topHairColor = [((bestKey >> 8) & 15) * 17, ((bestKey >> 4) & 15) * 17, (bestKey & 15) * 17];
         }
       }
       // 候选色聚类：发色有渐层会碎成多个色桶，需按色距合并；
@@ -1053,7 +1109,7 @@
     // 若发现头发更高会把边界抬回去，因此高发型不会被误裁，大帽子则被裁掉。
     const faceH0 = faceBotRow - faceTopRow;
     const hatAbove = faceTopRow >= 0 && faceH0 > 0
-      && faceTopRow - (topTrusted ? topRow : minY) > faceH0 * 1.2;
+      && faceTopRow - (topTrusted ? topRow : minY) > faceH0 * 0.75;
     // 顶部锚点：发色可信时取真实发顶，帽子/装饰顶允许超出画面上缘；
     // 不可信时回退全轮廓顶（宁可多留，绝不裁掉头发）。向上额外留 1% 身高保险，
     // 避免亮色发丝顶端被漏检时误裁。
@@ -1062,8 +1118,9 @@
     // 智能发顶二次校验：用发色在整幅轮廓内从最高行向下扫，找到第一片发色像素
     // 就把上边界移到它上方 1% 身高处。即使发顶高光/浅色发丝未被候选识别，
     // 也不会被裁掉；帽子颜色与发色差异大时不会被这条规则拉进画面。
-    if (hairTrusted && hairColor) {
-      const [hr, hg, hb] = hairColor;
+    if (hairTrusted && (topHairColor || hairColor)) {
+      const scanColor = topHairColor || hairColor;
+      const [hr, hg, hb] = scanColor;
       const loose2 = 150 * 150;
       for (let y = minY; y < topPx; y++) {
         const base = y * sw;
