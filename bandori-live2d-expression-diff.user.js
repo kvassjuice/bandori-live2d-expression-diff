@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.22.0
+// @version      3.23.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -707,6 +707,8 @@
     let hairColor = null;
     let outNeck = neckRow;
     let faceNeckCap = -1;
+    let faceTopRow = -1;
+    let faceBotRow = -1;
     {
       const zoneEnd = Math.min(maxY, minY + Math.round(bh * 0.4));
       // 肤色判定（Live2D 皮肤普遍为高明度暖色）：主色统计须排除肤色，
@@ -750,6 +752,8 @@
       let sX0 = minX;
       let sX1 = maxX;
       if (skN >= 30 && fBot - fTop >= 4 && fR > fL) {
+        faceTopRow = fTop;
+        faceBotRow = fBot;
         const fh = fBot - fTop;
         const fw = fR - fL;
         sY0 = Math.max(0, fTop - Math.round(fh * 0.25));
@@ -1025,10 +1029,17 @@
       headHS = Math.max(1, neckRow - minY);
     }
     const headH = headHS * ky;
+    // 帽子/头发智能判断：脸以上区域明显高于一张脸（>1.2 倍脸高）时，
+    // 视为戴了大帽子，上边界先压到脸上下方 0.8 倍脸高处；随后发顶扫描
+    // 若发现头发更高会把边界抬回去，因此高发型不会被误裁，大帽子则被裁掉。
+    const faceH0 = faceBotRow - faceTopRow;
+    const hatAbove = faceTopRow >= 0 && faceH0 > 0
+      && faceTopRow - (topTrusted ? topRow : minY) > faceH0 * 1.2;
     // 顶部锚点：发色可信时取真实发顶，帽子/装饰顶允许超出画面上缘；
     // 不可信时回退全轮廓顶（宁可多留，绝不裁掉头发）。向上额外留 1% 身高保险，
     // 避免亮色发丝顶端被漏检时误裁。
     let topPx = topTrusted ? Math.max(minY, topRow - Math.max(1, Math.round(bh * 0.01))) : minY;
+    if (hatAbove) topPx = Math.max(topPx, faceTopRow - Math.round(faceH0 * 0.8));
     // 智能发顶二次校验：用发色在整幅轮廓内从最高行向下扫，找到第一片发色像素
     // 就把上边界移到它上方 1% 身高处。即使发顶高光/浅色发丝未被候选识别，
     // 也不会被裁掉；帽子颜色与发色差异大时不会被这条规则拉进画面。
@@ -1104,8 +1115,13 @@
       (Math.max(1, headW) / personRows) * 95
     );
     const headPct = Math.min(25, headEst);
-    // 硬性下限：至少包含发顶到颈线，并按 1.35 头高兜底，绝不裁头/裁脸
-    const headFloor = ((neckRowBest + Math.max(1, Math.round(bh * 0.01)) - topPx) / personRows) * 100;
+    // 硬性下限：至少包含发顶到颈线；仅当头上有明显比脸更高的装饰（大帽子）时，
+    // 才额外保证覆盖到下巴下方 2% 身高，避免大帽子把脸挤出画面。
+    const neckFloor = ((neckRowBest + Math.max(1, Math.round(bh * 0.01)) - topPx) / personRows) * 100;
+    const faceFloor = hatAbove
+      ? ((faceBotRow + Math.max(1, Math.round(bh * 0.02)) - topPx) / personRows) * 100
+      : 0;
+    const headFloor = Math.max(neckFloor, faceFloor);
     const avatarMin = Math.max(12, headFloor, headEst * 1.35);
     const avatarMax = Math.min(62, Math.max(avatarMin + 4, headEst * 2));
     const avatarPct = clamp(
