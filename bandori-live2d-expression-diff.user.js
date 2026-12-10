@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.2
+// @version      3.30.3
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1050,18 +1050,18 @@
     let headH = 0;
     if (headHairS >= 4) {
       // 头像 = 发顶到下巴再带 0.08 头高（约 22% 全身高）；
-      // 胸像 = 下巴下方 0.62 头高，到胸口（约 33%）。比例全部相对
+      // 胸像 = 下巴下方 0.62 头高，最终收敛到 27%~31%。比例全部相对
       // 发顶→脚底的真实身高，帽子不参与，身体不会被帽子挤掉。
       const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
       const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
       avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 10, 55);
-      // 正常头身比（脸高占身高 14%~25%）的模型：头像 19%~24%、胸像 29%~34%，
+      // 正常头身比（脸高占身高 14%~25%）的模型：头像 19%~24%、胸像 27%~31%，
       // 避免大帽子/动作测量把比例带偏；只有过高/过矮等极端模型才保留计算值。
       const halfMeasured = ((halfBottom - topRow) / personH) * 100;
       const headPctOfBody = headHairS / personH;
       if (headPctOfBody >= 0.14 && headPctOfBody <= 0.25) {
         avatarPct = clamp(avatarPct, 19, 24);
-        halfPct = clamp(halfMeasured, 29, 34);
+        halfPct = clamp(halfMeasured, 27, 31);
       } else {
         halfPct = clamp(halfMeasured, avatarPct + 6, 88);
       }
@@ -1144,7 +1144,7 @@
   // 自动得出；点选模式时滑条重置为该模式的标准值，不记忆上一次拖动的数值。
   const TOP_MARGIN = 0.005;
   let composeMode = 'half'; // 'avatar' | 'half' | 'halfbody' | 'full'
-  const COMPOSE_RATIO_STD = { avatar: 22, half: 33, halfbody: 50, full: 100 };
+  const COMPOSE_RATIO_STD = { avatar: 22, half: 29, halfbody: 50, full: 100 };
   let composeRatioState = COMPOSE_RATIO_STD.half;
   let ratioUserSet = false;
   let lastSil = null;
@@ -1292,11 +1292,12 @@
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
     if (mode === 'halfbody') return 50;
-    // 胸像固定 33%：不同模型头身比差异很大，按测量值走会出现 27%~40% 的
-    // 大幅偏离；固定 33% 更符合「胸像」的统一取景预期，也保证批量一致。
-    if (mode === 'half') return COMPOSE_RATIO_STD.half;
+    // 头像/胸像用当前模型测量出的标准值：胸像已在 measureHeadRect 里收敛到
+    // 27%~31%，这里不再写死固定值，否则滑块与成图会偏离该范围。
     const s = sil || lastSil;
-    if (mode === 'avatar' && s && s.avatarRatio > 0) return s.avatarRatio;
+    if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
+      return mode === 'avatar' ? s.avatarRatio : s.halfRatio;
+    }
     return COMPOSE_RATIO_STD[mode] || 50;
   }
 
@@ -1470,6 +1471,45 @@
       ctx.drawImage(cur, cx, cy, cw, ch, dx, dy, dw, dh);
     } else {
       ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+  }
+
+  // 导出锐化：取景缩放（尤其放大）会软化边缘，最后做一次轻量 unsharp mask。
+  // 只处理完全不透明的内部像素，避免透明背景边缘出现黑边/白边光晕。
+  function sharpenExportCanvas(ctx, W, H, amount) {
+    if (!ctx || W < 3 || H < 3) return;
+    if (W * H > 2048 * 2048) return; // 超大图跳过，避免批量生成时卡顿
+    let img;
+    try {
+      img = ctx.getImageData(0, 0, W, H);
+    } catch {
+      return;
+    }
+    const src = new Uint8ClampedArray(img.data);
+    const dst = img.data;
+    const a = clamp(Number(amount) || 0, 0, 0.5);
+    if (!(a > 0)) return;
+    const c = 1 + 4 * a;
+    const row = W * 4;
+    for (let y = 1; y < H - 1; y++) {
+      const base = y * row;
+      for (let x = 1; x < W - 1; x++) {
+        const i = base + x * 4;
+        if (src[i + 3] < 250) continue;
+        const iu = i - row;
+        const id = i + row;
+        const il = i - 4;
+        const ir = i + 4;
+        if (src[iu + 3] < 250 || src[id + 3] < 250 || src[il + 3] < 250 || src[ir + 3] < 250) continue;
+        dst[i] = c * src[i] - a * (src[iu] + src[id] + src[il] + src[ir]);
+        dst[i + 1] = c * src[i + 1] - a * (src[iu + 1] + src[id + 1] + src[il + 1] + src[ir + 1]);
+        dst[i + 2] = c * src[i + 2] - a * (src[iu + 2] + src[id + 2] + src[il + 2] + src[ir + 2]);
+      }
+    }
+    try {
+      ctx.putImageData(img, 0, 0);
+    } catch {
+      /* 忽略 */
     }
   }
 
@@ -2182,14 +2222,19 @@
           }
         }
       }
+      let fdOut = null;
       try {
-        renderFrameTo(ctx, view, vw, vh, refSil, W, H, mode, ratio, state.backgroundColor, tfState);
+        fdOut = renderFrameTo(ctx, view, vw, vh, refSil, W, H, mode, ratio, state.backgroundColor, tfState);
       } finally {
         if (restoreSS) {
           restoreSS();
           restoreSS = null;
         }
       }
+      // 最清晰缩放：1:1 直出；需要放大时用高质量插值后再补一层锐化。
+      // 放大越多，锐化越明显；缩小/1:1 用较轻的锐化，避免边缘过冲。
+      const upScale = fdOut ? fdOut.dw / Math.max(1, fdOut.sw) : 1;
+      sharpenExportCanvas(ctx, W, H, upScale > 1.08 ? 0.24 : 0.15);
 
       restoreFit();
       return await new Promise((resolve) => {
@@ -4919,7 +4964,7 @@
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
               <button type="button" data-mode="avatar" title="头部特写：发顶到下巴，约 22% 全身高；帽子可超出画框">头像</button>
-              <button type="button" data-mode="half" class="on" title="胸像：发顶到胸口，约 33% 全身高；帽子可超出画框">胸像</button>
+              <button type="button" data-mode="half" class="on" title="胸像：发顶到胸口，约 27%~31% 全身高；帽子可超出画框">胸像</button>
               <button type="button" data-mode="halfbody" title="半身像：发顶到腰胯，固定 50% 截取比例；可用滑块微调">半身像</button>
               <button type="button" data-mode="full" title="全身像：完整人物，100% 截取；滑块往下拖可裁剪">全身像</button>
             </div>
