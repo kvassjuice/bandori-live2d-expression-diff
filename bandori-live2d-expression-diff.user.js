@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.4
+// @version      3.30.5
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -4935,6 +4935,13 @@
         .hint { font-size:10px; color:var(--edp-muted); text-align:left; }
         .pk-list::-webkit-scrollbar, .preview::-webkit-scrollbar { width:6px; }
         .pk-list::-webkit-scrollbar-thumb, .preview::-webkit-scrollbar-thumb { background:var(--edp-accent-line); border-radius:999px; }
+        .panel-ft { flex:none; display:flex; align-items:center; justify-content:center; gap:6px;
+          padding:7px 10px; border-top:1px solid var(--edp-line); background:var(--edp-card);
+          font-size:10px; color:var(--edp-muted); }
+        .collapsed .panel-ft { display:none; }
+        .panel-ft a { color:var(--edp-muted); text-decoration:none; font-weight:700; letter-spacing:.01em; }
+        .panel-ft a:hover { color:var(--edp-accent); text-decoration:underline; }
+        .panel-ft .sep { opacity:.45; }
       </style>
       <div class="panel" id="panel">
         <div class="hd" id="hd">
@@ -5026,6 +5033,13 @@
             <span class="sp"></span>
             <button class="pack-btn" id="packBtn" title="下载队列全部结果为 ZIP">直接打包</button>
           </div>
+        </div>
+        <div class="panel-ft" id="panelFt">
+          <a href="https://github.com/kvassjuice/bandori-live2d-expression-diff" target="_blank" rel="noopener noreferrer" title="GitHub 仓库">GitHub</a>
+          <span class="sep">·</span>
+          <a href="https://greasyfork.org/zh-CN/scripts/609232" target="_blank" rel="noopener noreferrer" title="Greasy Fork 分发页">Greasy Fork</a>
+          <span class="sep">·</span>
+          <a href="https://openuserjs.org/scripts/kvassjuice/BanG_Dream!_Live2D_%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D" target="_blank" rel="noopener noreferrer" title="OpenUserJS 分发页">OpenUserJS</a>
         </div>
       </div>
       <div class="picker" id="picker">
