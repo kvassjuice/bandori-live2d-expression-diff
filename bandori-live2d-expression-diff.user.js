@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.5
+// @version      3.30.6
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -972,6 +972,23 @@
                 const py = 0.299 * pr + 0.587 * pg + 0.114 * pb;
                 if (py >= hairY * 0.55 && py <= hairY * 1.35) hit = true;
               }
+            } else if (useHue) {
+              // 彩色发的浅色高光（如浅亚麻发顶）与主色欧氏距离可达 80~110；
+              // 按「同色相 + 有饱和 + 更亮」的窄带纳入。白色珠链/花朵饱和度低、
+              // 异色飘带色相差大，都不会因此被误当成头发。
+              const pr = d[i];
+              const pg = d[i + 1];
+              const pb = d[i + 2];
+              const pmx = Math.max(pr, pg, pb);
+              const psat = pmx > 0 ? (pmx - Math.min(pr, pg, pb)) / pmx : 0;
+              const py = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+              if (
+                dr * dr + dg * dg + db * db <= 110 * 110 &&
+                psat >= 0.04 &&
+                hueDist(rgbHue(pr, pg, pb), hairHue) <= 25 &&
+                py >= hairY * 0.85 &&
+                py <= hairY * 1.6
+              ) hit = true;
             }
           }
           if (hit) {
@@ -1039,7 +1056,14 @@
     const estHairTop = fBot > fTop ? fTop - Math.round((fBot - fTop) * 0.6) : minY;
     let topSample = minY;
     if (hairTrusted && hairTop >= 0) topSample = hairTop;
-    else if (fBot > fTop) topSample = Math.max(minY, hairTop >= 0 ? Math.max(estHairTop, hairTop) : estHairTop);
+    else if (fBot > fTop) {
+      // 不可信时掩膜顶只有落在脸的上方（可能是帽色混入）才取「估计值与掩膜顶
+      // 的较低者」；若掩膜在脸上方一无所获（hairTop >= fTop，例如头顶高光超出
+      // 色距范围，实测 004 长崎爽世 004_casual_winter_01），绝不能锚到脸下方的
+      // 侧发上，否则会把上半个头发连同额头一起截掉。
+      const anchor = hairTop >= 0 && hairTop < fTop ? Math.max(estHairTop, hairTop) : estHairTop;
+      topSample = Math.max(minY, anchor);
+    }
     const personH = Math.max(1, maxY - topSample + 1);
     const topRow = Math.max(minY, topSample - Math.max(1, Math.round(personH * 0.01)));
 
