@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.3
+// @version      3.30.4
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -3722,6 +3722,15 @@
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   }
 
+  // 名称严格比较：服装名存在前缀包含关系（例如
+  // 001_casual_winter_01 与 001_casual_winter_01_outer），
+  // 绝不能用 includes 判断“已是当前模型”，否则会把第一套服装当成第二套重复生成。
+  function sameName(a, b) {
+    const x = String(a || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const y = String(b || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return !!x && x === y;
+  }
+
   async function readOptionsUnlocked(trigger, opts = {}) {
     if (!trigger) return [];
     const { root } = await openDropdown(trigger);
@@ -3737,7 +3746,7 @@
     const tries = Math.max(1, opts.tries || 1);
     for (let i = 0; i < tries; i++) {
       // 已经是目标名称：直接成功，避免重复打开下拉、也避免从其它候选列表中绕行查找
-      if ((trigger.textContent || '').trim() === text) return;
+      if (sameName(trigger.textContent, text)) return;
       const { opts: list, root } = await openDropdown(trigger, opts.waitMs || 2500);
       let opt = list.find((o) => optionText(o) === text);
       if (!opt && root !== document) {
@@ -3765,9 +3774,9 @@
           await workerSleep(60);
         }
         if (closed) return;
-        // 下拉仍未关：以触发器文本是否更新为兜底判断
+        // 下拉仍未关：以触发器文本是否更新为兜底判断（必须严格相等，不能用前缀包含）
         const txt = (trigger.textContent || '').trim();
-        if (txt && (txt.includes(text) || text.includes(txt))) return;
+        if (sameName(txt, text)) return;
         logWarn(`选择「${text}」未生效，重试 ${i + 1}/${tries}`);
         closeDropdown();
         if (i < tries - 1) await workerSleep(opts.retryDelay || 600);
@@ -3813,9 +3822,7 @@
       } catch {
         trigTxt = '';
       }
-      const nameMatched =
-        !!(st && st.selectedModel === costumeText) ||
-        (!!trigTxt && (trigTxt === costumeText || trigTxt.includes(costumeText) || costumeText.includes(trigTxt)));
+      const nameMatched = sameName(st && st.selectedModel, costumeText) || sameName(trigTxt, costumeText);
       // 注意：不再要求 motions/expressions 非空——无表情/无动作模型也要能截一张
       if (st && nameMatched && !loading) return st;
       if (loading) {
@@ -4297,7 +4304,7 @@
           if (!charTrig) throw Error('角色下拉框丢失');
           // 已经是当前角色时不再重复点选，避免打断正在进行的模型加载
           const curCharTxt = (charTrig.textContent || '').trim();
-          const charAlready = !!curCharTxt && (curCharTxt === c.name || curCharTxt.includes(c.name) || c.name.includes(curCharTxt));
+          const charAlready = sameName(curCharTxt, c.name);
           if (charAlready) {
             logInfo(`角色「${c.name}」已是当前角色，跳过重复切换`);
           } else {
@@ -4387,8 +4394,7 @@
               const ctNow = costumeSelectTrigger() || costTrigger;
               // 已经是目标服装时不再重复点选，避免打断仍在进行的加载（后台尤其明显）
               const curCostTxt = (ctNow?.textContent || '').trim();
-              const costAlready =
-                !!curCostTxt && (curCostTxt === cname || curCostTxt.includes(cname) || cname.includes(curCostTxt));
+              const costAlready = sameName(curCostTxt, cname);
               if (costAlready) {
                 logInfo(`服装「${cname}」已是当前模型，跳过重复切换，直接等待加载完成`);
               } else {
