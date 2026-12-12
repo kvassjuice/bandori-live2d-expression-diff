@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.8
+// @version      3.30.9
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1119,6 +1119,23 @@
     let avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 16, 40);
     let halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 5, 52);
     let halfbodyPct = clamp(((hipBottom - topRow) / personH) * 100, halfPct + 6, 68);
+    // Our Notes 仍按旧口径（脸框下巴推算 + 固定收敛），只有 GBP 用上面的解剖定位
+    const headHairS = fBot > topRow ? fBot - topRow : 0;
+    let avatarPctLegacy = 22;
+    let halfPctLegacy = 33;
+    if (headHairS >= 4) {
+      const avatarBottomL = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
+      const halfBottomL = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
+      avatarPctLegacy = clamp(((avatarBottomL - topRow) / personH) * 100, 10, 55);
+      const halfMeasured = ((halfBottomL - topRow) / personH) * 100;
+      const headPctOfBody = headHairS / personH;
+      if (headPctOfBody >= 0.14 && headPctOfBody <= 0.25) {
+        avatarPctLegacy = clamp(avatarPctLegacy, 19, 24);
+        halfPctLegacy = clamp(halfMeasured, 27, 31);
+      } else {
+        halfPctLegacy = clamp(halfMeasured, avatarPctLegacy + 6, 88);
+      }
+    }
     const headH = (fBot > topRow ? fBot - topRow : Math.round(personH * 0.16)) * ky;
 
     // ---- 5) 头宽 / 中轴 / 身体宽度 ----
@@ -1171,6 +1188,8 @@
       avatarRatio: Math.round(avatarPct),
       halfRatio: Math.round(halfPct),
       halfbodyRatio: Math.round(halfbodyPct),
+      avatarRatioLegacy: Math.round(avatarPctLegacy),
+      halfRatioLegacy: Math.round(halfPctLegacy),
       shoulderRow: shoulderRow * ky,
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
@@ -1235,6 +1254,8 @@
         avatarRatio: sil.avatarRatio,
         halfRatio: sil.halfRatio,
         halfbodyRatio: sil.halfbodyRatio,
+        avatarRatioLegacy: sil.avatarRatioLegacy,
+        halfRatioLegacy: sil.halfRatioLegacy,
         bodyW: sil.bodyW,
         trusted: !!sil.trusted,
       },
@@ -1270,6 +1291,8 @@
       avatarRatio: s.avatarRatio,
       halfRatio: s.halfRatio,
       halfbodyRatio: s.halfbodyRatio,
+      avatarRatioLegacy: s.avatarRatioLegacy,
+      halfRatioLegacy: s.halfRatioLegacy,
       bodyW: (s.bodyW || 0) * kx,
       trusted: s.trusted,
       sample: null,
@@ -1357,12 +1380,56 @@
     if (ref) setComposeRef(key, ref.sil, ref.vw, ref.vh, true);
   }
 
+  // 站点「作品来源」当前选中项：gbp | ournotes。
+  // 选中态 = 实心粉色边框（#E5004F）+ 10% 粉色底；未选中是 20% 透明边框。
+  // 兜底按控制面板标签判断：GBP 用「服装」，Our Notes 用「模型」。
+  let siteSrcCache = { at: 0, val: 'gbp' };
+  function siteSource() {
+    const now = Date.now();
+    if (now - siteSrcCache.at < 800) return siteSrcCache.val;
+    let val = '';
+    try {
+      const pick = (re) => Array.from(document.querySelectorAll('button')).find((b) => re.test((b.textContent || '').trim())) || null;
+      const isOn = (btn) => {
+        if (!btn) return false;
+        if (/bg-\[#E5004F\]\/10/.test(btn.className || '')) return true;
+        try {
+          return getComputedStyle(btn).borderTopColor === 'rgb(229, 0, 79)';
+        } catch {
+          return false;
+        }
+      };
+      const gbpBtn = pick(/^girls\s*band\s*party$/i);
+      const ourBtn = pick(/^our\s*notes$/i);
+      if (isOn(ourBtn)) val = 'ournotes';
+      else if (isOn(gbpBtn)) val = 'gbp';
+      if (!val) {
+        const labels = Array.from(document.querySelectorAll('label')).map((l) => (l.textContent || '').trim());
+        if (labels.includes('服装')) val = 'gbp';
+        else if (labels.includes('模型')) val = 'ournotes';
+      }
+    } catch {
+      /* 忽略 */
+    }
+    if (!val) val = siteSrcCache.val || 'gbp';
+    siteSrcCache = { at: now, val };
+    return val;
+  }
+
   // 当前模型下该模式的标准比例
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
-    // 头像/胸像/半身像都用当前模型实测的解剖分界（肩线、胸腹交界、臀部），
-    // 不再写死固定值，换模型/换服装时自动适配头身比
     const s = sil || lastSil;
+    // Our Notes 沿用旧口径（脸框下巴推算、头像 19%~24%、胸像 27%~31%、半身 50%）
+    if (siteSource() === 'ournotes') {
+      if (mode === 'halfbody') return COMPOSE_RATIO_STD.halfbody || 50;
+      if (s && s.avatarRatioLegacy > 0 && s.halfRatioLegacy > 0) {
+        return mode === 'avatar' ? s.avatarRatioLegacy : s.halfRatioLegacy;
+      }
+      return COMPOSE_RATIO_STD[mode] || 50;
+    }
+    // GBP：头像/胸像/半身像都用当前模型实测的解剖分界（肩线、胸腹交界、臀部），
+    // 不写死固定值，换模型/换服装时自动适配头身比
     if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
       if (mode === 'avatar') return s.avatarRatio;
       if (mode === 'half') return s.halfRatio;
