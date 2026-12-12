@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.7
+// @version      3.30.8
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1067,32 +1067,59 @@
     const personH = Math.max(1, maxY - topSample + 1);
     const topRow = Math.max(minY, topSample - Math.max(1, Math.round(personH * 0.01)));
 
-    // ---- 4) 肩线 / 标准比例（全部相对发顶→脚底的真实身高） ----
-    const headHairS = fBot > topRow ? fBot - topRow : 0;
-    let avatarPct = 22;
-    let halfPct = 33;
-    let headH = 0;
-    if (headHairS >= 4) {
-      // 头像 = 发顶到下巴再带 0.08 头高（约 22% 全身高）；
-      // 胸像 = 下巴下方 0.62 头高，最终收敛到 27%~31%。比例全部相对
-      // 发顶→脚底的真实身高，帽子不参与，身体不会被帽子挤掉。
-      const avatarBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.08));
-      const halfBottom = Math.min(maxY, fBot + Math.round(headHairS * 0.62));
-      avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 10, 55);
-      // 正常头身比（脸高占身高 14%~25%）的模型：头像 19%~24%、胸像 27%~31%，
-      // 避免大帽子/动作测量把比例带偏；只有过高/过矮等极端模型才保留计算值。
-      const halfMeasured = ((halfBottom - topRow) / personH) * 100;
-      const headPctOfBody = headHairS / personH;
-      if (headPctOfBody >= 0.14 && headPctOfBody <= 0.25) {
-        avatarPct = clamp(avatarPct, 19, 24);
-        halfPct = clamp(halfMeasured, 27, 31);
-      } else {
-        halfPct = clamp(halfMeasured, avatarPct + 6, 88);
+    // ---- 4) 肩线 / 构图分界（头像=肩膀以上、胸像=胸腹交界以上、半身像=臀部以上）----
+    // 全部按轮廓宽度定位，不依赖肤色（金发/棕发会被肤色判定误吞，导致下巴跑到胸口），
+    // 也不受帽子影响：颈部是头宽下方最明显的收窄行，肩线是随后宽度回升的行。
+    const rowW = (y) => (y >= 0 && y < sw && rowR[y] >= 0 ? rowR[y] - rowL[y] + 1 : 0);
+    // 头部最宽行只在头顶 20% 身高内找：肩/胸/裙摆比头宽，不能参与
+    let headMaxW = 0;
+    let headMaxRow = topRow;
+    const headScanEnd = Math.min(maxY, topRow + Math.round(personH * 0.2));
+    for (let y = topRow; y <= headScanEnd; y++) {
+      const w = rowW(y);
+      if (w > headMaxW) {
+        headMaxW = w;
+        headMaxRow = y;
       }
-      headH = headHairS * ky;
-    } else {
-      headH = Math.round(personH * 0.16) * ky;
     }
+    // 颈部 = 头宽下方 16% 身高内的最窄行（收窄到 92% 头宽以内才算数）
+    let neckRow = -1;
+    let neckW = Infinity;
+    const neckScanEnd = Math.min(maxY, headMaxRow + Math.round(personH * 0.16));
+    for (let y = headMaxRow + 1; y <= neckScanEnd; y++) {
+      const w = rowW(y);
+      if (w > 0 && w < neckW) {
+        neckW = w;
+        neckRow = y;
+      }
+    }
+    let shoulderRow = -1;
+    if (neckRow > 0 && neckW <= headMaxW * 0.92) {
+      // 肩线 = 颈部下方宽度回升到颈部 1.12 倍的第一行
+      const shoulderScanEnd = Math.min(maxY, neckRow + Math.round(personH * 0.12));
+      for (let y = neckRow + 1; y <= shoulderScanEnd; y++) {
+        const w = rowW(y);
+        if (w >= neckW * 1.12) {
+          shoulderRow = y;
+          break;
+        }
+      }
+    }
+    if (shoulderRow < 0 || !(neckW <= headMaxW * 0.92)) {
+      // 头发/高领把颈部挡住时，用脸框下巴 + 3% 身高兜底（仍是肩膀位置）
+      const chinS = fBot > topRow ? fBot : topRow + Math.round(personH * 0.2);
+      shoulderRow = Math.min(maxY, chinS + Math.round(personH * 0.03));
+    }
+    // 肩线→脚底这一段的比例取自人体/二次元通用解剖位置：
+    // 胸腹交界（胸下缘）≈ 22%、臀部（胯线）≈ 44%
+    const torsoHS = Math.max(1, maxY - shoulderRow);
+    const avatarBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.05));
+    const halfBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.22));
+    const hipBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.44));
+    let avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 16, 40);
+    let halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 5, 52);
+    let halfbodyPct = clamp(((hipBottom - topRow) / personH) * 100, halfPct + 6, 68);
+    const headH = (fBot > topRow ? fBot - topRow : Math.round(personH * 0.16)) * ky;
 
     // ---- 5) 头宽 / 中轴 / 身体宽度 ----
     let headW = 0;
@@ -1143,6 +1170,8 @@
       bodyW: Math.max(1, bodyW) * kx,
       avatarRatio: Math.round(avatarPct),
       halfRatio: Math.round(halfPct),
+      halfbodyRatio: Math.round(halfbodyPct),
+      shoulderRow: shoulderRow * ky,
       cx: ((minX + maxX) / 2) * kx,
       headW: Math.max(1, headW) * kx,
       headH,
@@ -1205,6 +1234,7 @@
         headCx: sil.headCx,
         avatarRatio: sil.avatarRatio,
         halfRatio: sil.halfRatio,
+        halfbodyRatio: sil.halfbodyRatio,
         bodyW: sil.bodyW,
         trusted: !!sil.trusted,
       },
@@ -1239,6 +1269,7 @@
       headCx: s.headCx * kx,
       avatarRatio: s.avatarRatio,
       halfRatio: s.halfRatio,
+      halfbodyRatio: s.halfbodyRatio,
       bodyW: (s.bodyW || 0) * kx,
       trusted: s.trusted,
       sample: null,
@@ -1329,12 +1360,13 @@
   // 当前模型下该模式的标准比例
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
-    if (mode === 'halfbody') return 50;
-    // 头像/胸像用当前模型测量出的标准值：胸像已在 measureHeadRect 里收敛到
-    // 27%~31%，这里不再写死固定值，否则滑块与成图会偏离该范围。
+    // 头像/胸像/半身像都用当前模型实测的解剖分界（肩线、胸腹交界、臀部），
+    // 不再写死固定值，换模型/换服装时自动适配头身比
     const s = sil || lastSil;
     if (s && s.avatarRatio > 0 && s.halfRatio > 0) {
-      return mode === 'avatar' ? s.avatarRatio : s.halfRatio;
+      if (mode === 'avatar') return s.avatarRatio;
+      if (mode === 'half') return s.halfRatio;
+      if (mode === 'halfbody' && s.halfbodyRatio > 0) return s.halfbodyRatio;
     }
     return COMPOSE_RATIO_STD[mode] || 50;
   }
