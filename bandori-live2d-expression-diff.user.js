@@ -1,7 +1,7 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.6
+// @version      3.30.7
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1148,6 +1148,9 @@
       headH,
       headCx: headCx * kx,
       trusted: hairTrusted,
+      // 轮廓贴住画布上/下缘：模型没被完整装进画布（适配失效或姿势超出），
+      // 此时身高等比例不可测，不能用来建立构图基准
+      clipped: minY <= 1 || maxY >= sw - 2,
       dbg: { hairTop, hairTrusted, fTop, fBot, hairColor, minY, maxY, topRow, minX, maxX, fL, fR, hairDbg },
       sample: {
         sw,
@@ -1184,6 +1187,9 @@
     if (!force && composeRef && composeRef.key === key) return false;
     composeRef = {
       key,
+      // 绑定建立基准时的适配签名：站点变换/画布尺寸变化后模型在画面里的位置和大小
+      // 会变，旧基准不能再用，否则取景框会整体错位（画面上方出现大片空白）
+      fitSig: fitCache.sig || '',
       viewW: viewW || 1,
       viewH: viewH || 1,
       sil: {
@@ -1203,6 +1209,14 @@
         trusted: !!sil.trusted,
       },
     };
+    return true;
+  }
+
+  // 基准是否仍然有效：同一模型 + 同一套适配（站点变换/画布尺寸未变）
+  function composeRefFresh(key) {
+    if (!composeRef) return false;
+    if (key && composeRef.key !== key) return false;
+    if ((composeRef.fitSig || '') !== (fitCache.sig || '')) return false;
     return true;
   }
 
@@ -1278,7 +1292,7 @@
     const view = app && (app.view || app.canvas);
     if (!view) return;
     readTfState(state);
-    const fit = fitModelsToStage(app, state);
+    const fit = fitModelsToStage(app, state, true);
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     let ref = null;
     try {
@@ -1286,12 +1300,12 @@
         if (attempt) await sleep(180);
         forceRender(app);
         const sil = measureHeadRect(view);
-        if (sil && sil.trusted) {
+        if (sil && sil.trusted && !sil.clipped) {
           ref = { sil, vw: view.width, vh: view.height };
           break;
         }
         const hi = measureAtHigherRes(app, view);
-        if (hi && hi.sil.trusted) {
+        if (hi && hi.sil.trusted && !hi.sil.clipped) {
           ref = hi;
           break;
         }
@@ -1639,16 +1653,71 @@
     }
   }
 
+  // 视图当前实际绘制内容的包围盒（比例坐标，含是否贴边被裁的标记）。
+  // Cubism 模型的 getBounds() 返回的是 model canvas 矩形，大裙摆/长腿/长身模型的
+  // 绘制会明显超出该矩形（实测 018_live_event_327_ur 的绘制高度约为 bounds 的
+  // 1.6 倍）：只按 bounds 适配会让腿/裙摆留在画布外，截取时被裁。
+  const VIEWBOX_SW = 256;
+  let viewBoxCanvas = null;
+  function measureViewBox(view) {
+    if (!view || !(view.width > 0) || !(view.height > 0)) return null;
+    const sw = VIEWBOX_SW;
+    if (!viewBoxCanvas) viewBoxCanvas = document.createElement('canvas');
+    if (viewBoxCanvas.width !== sw || viewBoxCanvas.height !== sw) {
+      viewBoxCanvas.width = sw;
+      viewBoxCanvas.height = sw;
+    }
+    const g = viewBoxCanvas.getContext('2d', { willReadFrequently: true });
+    if (!g) return null;
+    g.clearRect(0, 0, sw, sw);
+    let d;
+    try {
+      g.drawImage(view, 0, 0, view.width, view.height, 0, 0, sw, sw);
+      d = g.getImageData(0, 0, sw, sw).data;
+    } catch {
+      return null;
+    }
+    let minX = sw;
+    let maxX = -1;
+    let minY = sw;
+    let maxY = -1;
+    for (let y = 0; y < sw; y++) {
+      const base = y * sw;
+      for (let x = 0; x < sw; x++) {
+        if (d[(base + x) * 4 + 3] > 8) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < 0) return null;
+    return {
+      x0: minX / sw,
+      x1: (maxX + 1) / sw,
+      y0: minY / sw,
+      y1: (maxY + 1) / sw,
+      clipped: minX <= 0 || maxX >= sw - 1 || minY <= 0 || maxY >= sw - 1,
+    };
+  }
+
   // 站点视图可能被放大或偏移，固定构图直接截取会裁到肢体。
-  // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含 10% 安全边距），
+  // 截取/预览前先把舞台中的模型整体等比缩放到画布内（含安全边距），
   // 结束后立即恢复站点原状；返回恢复函数，失败时返回 null。
   //
   // 站点「变换」面板（偏移/缩放）不与取景打架：
   //   · 适配始终执行 → 轮廓测量永远完整，全身像永远是全身、头顶永不缺失；
   //   · 用户缩放/位移作为取景相机微调，只叠加一次（见 cropComposeLayout）。
+  //
+  // 适配分两步：先用 getBounds() 估一个比例，再用「实际绘制轮廓」校正——
+  // 绘制轮廓贴边（说明模型仍在画布外）就继续缩小，直到完整进入画布，
+  // 然后按真实轮廓放大到 90% 并居中。校正结果按「模型 + 站点变换 + 画布尺寸」
+  // 缓存，预览每帧只需套用缓存值，不做昂贵的渲染测量。
   let fitActive = 0;
+  let fitCache = { sig: '', acc: 1, panX: 0, panY: 0 };
 
-  function fitModelsToStage(app, state) {
+  function fitModelsToStage(app, state, force) {
     const models = state && state.handle && state.handle.getModels ? state.handle.getModels() : [];
     const list = (models || []).filter((m) => m && m.scale && m.position && typeof m.getBounds === 'function');
     if (!list.length) return null;
@@ -1675,27 +1744,35 @@
       saved.push({ m, sx: m.scale.x, sy: m.scale.y, x: m.x, y: m.y });
     }
     if (!saved.length || !(maxX > minX) || !(maxY > minY)) return null;
-    // 始终把完整模型等比放入画布（90% 安全边距）：保证大帽子/长身模型的身体
-    // 也在画布内，站点 XY/缩放不影响取景基准，随后由取景层把用户变换叠加一次。
     const bw = maxX - minX;
     const bh = maxY - minY;
-    const k = clamp(Math.min((W * 0.9) / bw, (H * 0.9) / bh), 0.2, 1.5);
-    if (!(k > 0) || !Number.isFinite(k)) return null;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    const dx = W / 2 - cx;
-    const dy = H / 2 - cy;
+    const k0 = clamp(Math.min((W * 0.9) / bw, (H * 0.9) / bh), 0.2, 1.5);
+    if (!(k0 > 0) || !Number.isFinite(k0)) return null;
+    const key = state && state.selectedModel ? state.selectedModel : '';
+    const sig = [
+      key,
+      Math.round(W),
+      Math.round(H),
+      Math.round(bw),
+      Math.round(bh),
+      saved.map((s) => `${s.sx.toFixed(3)},${s.sy.toFixed(3)},${Math.round(s.x)},${Math.round(s.y)}`).join(';'),
+    ].join('#');
+    // 以 bounds 中心为锚点整体缩放 + 平移（与取景无关，只负责把模型放进画布）
+    const apply = (acc, panX, panY) => {
+      for (const s of saved) {
+        try {
+          s.m.scale.set(s.sx * acc, s.sy * acc);
+          s.m.position.set(cx + (s.x - cx) * acc + panX, cy + (s.y - cy) * acc + panY);
+        } catch {
+          /* 忽略单个模型异常 */
+        }
+      }
+    };
     fitActive++;
     let restored = false;
-    for (const s of saved) {
-      try {
-        s.m.scale.set(s.sx * k, s.sy * k);
-        s.m.position.set(cx + (s.x - cx) * k + dx, cy + (s.y - cy) * k + dy);
-      } catch {
-        /* 忽略单个模型异常 */
-      }
-    }
-    return () => {
+    const restore = () => {
       if (restored) return;
       restored = true;
       fitActive = Math.max(0, fitActive - 1);
@@ -1708,6 +1785,52 @@
         }
       }
     };
+    const dx0 = W / 2 - cx;
+    const dy0 = H / 2 - cy;
+    let acc = k0;
+    let panX = dx0;
+    let panY = dy0;
+    if (!force && fitCache.sig && fitCache.sig === sig) {
+      acc = fitCache.acc;
+      panX = fitCache.panX;
+      panY = fitCache.panY;
+      apply(acc, panX, panY);
+    } else {
+      apply(acc, panX, panY);
+      const view = app.view || app.canvas;
+      let box = null;
+      // 1) 绘制轮廓仍贴边 → 继续缩小，直到完整进入画布
+      for (let i = 0; i < 6; i++) {
+        forceRender(app);
+        box = measureViewBox(view);
+        if (!box || !box.clipped) break;
+        acc *= 0.8;
+        panX = dx0;
+        panY = dy0;
+        apply(acc, panX, panY);
+      }
+      // 2) 按真实绘制轮廓重算比例并居中（纯几何预测，无需再渲染一次）
+      if (box) {
+        const bcx = ((box.x0 + box.x1) / 2) * W;
+        const bcy = ((box.y0 + box.y1) / 2) * H;
+        const bwd = Math.max(1, (box.x1 - box.x0) * W);
+        const bhd = Math.max(1, (box.y1 - box.y0) * H);
+        const f = clamp(Math.min((W * 0.9) / bwd, (H * 0.9) / bhd), 0.35, 1.25);
+        // 当前变换下的绘制中心换算回原坐标（缩放锚点 = bounds 中心）
+        const ox = (bcx - panX - cx) / acc;
+        const oy = (bcy - panY - cy) / acc;
+        acc *= f;
+        panX = W / 2 - cx - ox * acc;
+        panY = H / 2 - cy - oy * acc;
+        apply(acc, panX, panY);
+        fitCache = { sig, acc, panX, panY };
+      } else {
+        // 读不到画面（后台/缓冲失效）：保留 bounds 估算，但同步签名，
+        // 避免构图基准被误判为失效而每帧重建
+        fitCache = { sig, acc, panX, panY };
+      }
+    }
+    return restore;
   }
 
   // 站点查看器是否仍显示「Now Loading」遮罩（后台加载慢时用于区分"加载中"与"模型丢失"）
@@ -2009,7 +2132,7 @@
       const nowPv = performance.now();
       const ratioActive = nowPv - ratioInputAt < 320;
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
-      if (composeRef && composeRef.key !== modelKey) composeRef = null;
+      if (!composeRefFresh(modelKey)) composeRef = null;
       let sil = null;
       if (ratioActive && composeRef) {
         sil = composeRefSil(view.width || 400, view.height || 400);
@@ -2018,8 +2141,11 @@
       } else {
         sil = measureHeadRect(view);
         lastMeasureAt = nowPv;
+        // 轮廓贴边＝适配没把模型完整放进画布（换了姿势/大动作）：作废缓存，
+        // 下一帧按当前绘制范围重新适配；同时不拿被裁的测量值建立构图基准
+        if (sil && sil.clipped) fitCache.sig = '';
         // 只在发顶可信时建立基准；已有可信基准则不再被动作姿势改写
-        if (modelKey && sil && sil.trusted && (!composeRef || !composeRef.sil.trusted)) {
+        if (modelKey && sil && sil.trusted && !sil.clipped && (!composeRef || !composeRef.sil.trusted)) {
           setComposeRef(modelKey, sil, view.width, view.height, true);
         }
       }
@@ -2040,7 +2166,7 @@
           refSil = composeRefSil(vw, vh);
         } else {
           sil = measureHeadRect(view);
-          if (modelKey && sil && sil.trusted) {
+          if (modelKey && sil && sil.trusted && !sil.clipped) {
             setComposeRef(modelKey, sil, vw, vh, true);
             refSil = composeRefSil(vw, vh);
           } else {
@@ -2127,7 +2253,7 @@
     // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
     // （先读取站点变换量：适配会临时改模型缩放，之后再读会被污染）
     readTfState(state);
-    const fit = autoZoom ? fitModelsToStage(app, state) : null;
+    const fit = autoZoom ? fitModelsToStage(app, state, true) : null;
     let fitRestored = false;
     const restoreFit = () => {
       if (fit && !fitRestored) {
@@ -2167,8 +2293,8 @@
       let sil = autoZoom ? measureHeadRect(view) : null;
       // 构图基准：同一模型复用可信基准，动作姿势不会改变输出大小
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
-      if (composeRef && composeRef.key !== modelKey) composeRef = null;
-      if (autoZoom && modelKey && sil && sil.trusted && (!composeRef || !composeRef.sil.trusted)) {
+      if (!composeRefFresh(modelKey)) composeRef = null;
+      if (autoZoom && modelKey && sil && sil.trusted && !sil.clipped && (!composeRef || !composeRef.sil.trusted)) {
         setComposeRef(modelKey, sil, vw0, vh0, true);
       }
       let refSil = composeRef ? composeRefSil(vw0, vh0) : sil;
@@ -2226,7 +2352,7 @@
                       refSil = composeRefSil(vw, vh);
                     } else {
                       sil = measureHeadRect(view);
-                      if (modelKey && sil && sil.trusted) {
+                      if (modelKey && sil && sil.trusted && !sil.clipped) {
                         setComposeRef(modelKey, sil, vw, vh, true);
                         refSil = composeRefSil(vw, vh);
                       } else {
