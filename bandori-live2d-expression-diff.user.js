@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.9
+// @version      3.30.10
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1119,6 +1119,11 @@
     let avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 16, 40);
     let halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 5, 52);
     let halfbodyPct = clamp(((hipBottom - topRow) / personH) * 100, halfPct + 6, 68);
+    // 胸像收敛到 30%~31%（用户要求：人物在画面里更满、贴近胸像观感）；
+    // 头像必须比胸像更近，冲突时把头像压在胸像以下
+    halfPct = clamp(halfPct, 30, 31);
+    if (avatarPct > halfPct - 3) avatarPct = Math.max(14, halfPct - 3);
+    if (halfbodyPct < halfPct + 6) halfbodyPct = clamp(halfPct + 6, 0, 68);
     // Our Notes 仍按旧口径（脸框下巴推算 + 固定收敛），只有 GBP 用上面的解剖定位
     const headHairS = fBot > topRow ? fBot - topRow : 0;
     let avatarPctLegacy = 22;
@@ -1420,12 +1425,15 @@
   function presetRatioForMode(mode, sil) {
     if (mode === 'full') return 100;
     const s = sil || lastSil;
-    // Our Notes 沿用旧口径（脸框下巴推算、头像 19%~24%、胸像 27%~31%、半身 50%）
+    // Our Notes 沿用旧口径（脸框下巴推算、头像 19%~24%、胸像 30%~31%、半身 50%）
     if (siteSource() === 'ournotes') {
       if (mode === 'halfbody') return COMPOSE_RATIO_STD.halfbody || 50;
-      if (s && s.avatarRatioLegacy > 0 && s.halfRatioLegacy > 0) {
-        return mode === 'avatar' ? s.avatarRatioLegacy : s.halfRatioLegacy;
+      if (mode === 'half') {
+        // 胸像实测值略上提，收敛在 30%~31%，成图比原来再大一点
+        const halfL = s && s.halfRatioLegacy > 0 ? s.halfRatioLegacy : 31;
+        return clamp(halfL, 30, 31);
       }
+      if (s && s.avatarRatioLegacy > 0 && s.halfRatioLegacy > 0) return s.avatarRatioLegacy;
       return COMPOSE_RATIO_STD[mode] || 50;
     }
     // GBP：头像/胸像/半身像都用当前模型实测的解剖分界（肩线、胸腹交界、臀部），
