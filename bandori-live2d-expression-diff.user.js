@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.10
+// @version      3.30.12
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -2013,6 +2013,22 @@
   // 正在进行的截图数：实时预览循环在截图期间停摆，避免与成图渲染争抢 GPU/主线程
   let captureInFlight = 0;
   let ssInFlight = 0; // 超采样互斥：并发截图时只允许一个 bump，避免恢复值被嵌套污染
+  // 批量快速出图：跨帧保留超采样分辨率（同一模型/取景每帧需要的放大率一致），
+  // 避免每帧「放大 → 渲染 → 还原 → 再放大」两次 canvas 尺寸切换与渲染缓冲重建。
+  // 任务结束或离开快速批量时统一还原站点原始分辨率。
+  let heldSS = null; // { renderer, origRes, lw, lh }
+  function releaseHeldSS() {
+    if (!heldSS) return;
+    const h = heldSS;
+    heldSS = null;
+    try {
+      h.renderer.resolution = h.origRes;
+      h.renderer.resize(h.lw, h.lh);
+    } catch {
+      /* 忽略恢复异常 */
+    }
+    ssInFlight = 0;
+  }
   // 预览超采样：取景放大时临时提升站点 WebGL 渲染分辨率并保持（预览期间画面同样变清晰），
   // 预览停止/切回全身等无放大场景立即恢复；与导出截图的 bump 通过 ssInFlight 互斥
   let pvSS = null; // { renderer, origRes, lw, lh, origW }
@@ -2360,13 +2376,19 @@
     // 固定构图：先把模型整体放入舞台，保证全身/半身取景不被站点当前缩放裁切
     // （先读取站点变换量：适配会临时改模型缩放，之后再读会被污染）
     readTfState(state);
-    const fit = autoZoom ? fitModelsToStage(app, state, true) : null;
+    // 快速模式出图：每帧随后都会按取景重新渲染，适配收尾无需再把站点原姿势重绘一遍
+    const fastMode = !!(ui.optFast && ui.optFast.checked && keepAlive);
+    // 仅在真正的批量任务中跨帧保留超采样分辨率（任务 finally 里统一还原）
+    const fastBatch = fastMode && run.active;
+    // 适配结果按「模型 + 站点变换 + 画布尺寸 + bounds」缓存：同一动作下切换表情时姿态不变，
+    // 直接复用上次的适配参数，省掉每帧的试渲染 + 画布读回轮廓测量。
+    const fit = autoZoom ? fitModelsToStage(app, state, false) : null;
     let fitRestored = false;
     const restoreFit = () => {
       if (fit && !fitRestored) {
         fitRestored = true;
         fit();
-        forceRender(app);
+        if (!fastMode) forceRender(app);
       }
     };
 
@@ -2377,11 +2399,11 @@
     // 先干净还原预览超采样，导出在自己的 try/finally 里重新 bump，
     // 避免嵌套记录到放大后的 origRes 导致恢复污染（画布永久卡在高分辨率）
     pvSSRestore();
+    // 超采样句柄只在快速批量内跨帧保留；离开快速批量或渲染器变化时先还原
+    if (heldSS && (!fastBatch || heldSS.renderer !== app.renderer)) releaseHeldSS();
     captureInFlight++;
     try {
-      if (fit) forceRender(app);
-      forceRender(app);
-
+      let rendered = false; // 当前画布是否已按本次取景渲染过，避免重复整帧重绘
       const out = document.createElement('canvas');
       out.width = W;
       out.height = H;
@@ -2397,10 +2419,16 @@
       // 让输出像素尽量对应真实源像素，截完立即恢复原分辨率与画布尺寸。
       let vw = vw0;
       let vh = vh0;
-      let sil = autoZoom ? measureHeadRect(view) : null;
       // 构图基准：同一模型复用可信基准，动作姿势不会改变输出大小
       const modelKey = state && state.selectedModel ? state.selectedModel : '';
       if (!composeRefFresh(modelKey)) composeRef = null;
+      // 已有可信基准时无需读画面测量轮廓；缺少基准时才先渲染一帧供采样
+      let sil = null;
+      if (autoZoom && (!composeRef || !composeRef.sil.trusted)) {
+        forceRender(app);
+        rendered = true;
+        sil = measureHeadRect(view);
+      }
       if (autoZoom && modelKey && sil && sil.trusted && !sil.clipped && (!composeRef || !composeRef.sil.trusted)) {
         setComposeRef(modelKey, sil, vw0, vh0, true);
       }
@@ -2435,7 +2463,7 @@
               const res2 = Math.max(origRes, wantPx / lw);
               if (res2 > origRes * 1.05) {
                 ssInFlight = 1;
-                restoreSS = () => {
+                const restoreNow = () => {
                   try {
                     renderer.resolution = origRes;
                     renderer.resize(lw, lh);
@@ -2444,14 +2472,23 @@
                   }
                   ssInFlight = 0;
                 };
+                restoreSS = (immediate) => {
+                  if (fastBatch && !immediate) {
+                    // 快速批量：保留当前放大分辨率供下一帧直接复用，省掉每帧还原再放大
+                    heldSS = { renderer, origRes, lw, lh };
+                    return;
+                  }
+                  restoreNow();
+                };
                 renderer.resolution = res2;
                 renderer.resize(lw, lh);
                 if (Math.abs((view.width || 0) - Math.round(lw * res2)) > 4) {
                   // bump 未按预期生效（渲染器行为异常），放弃超采样并还原
-                  restoreSS();
+                  restoreNow();
                   restoreSS = null;
                 } else {
                   forceRender(app);
+                  rendered = true;
                   vw = view.width || vw0;
                   vh = view.height || vh0;
                   if (autoZoom) {
@@ -2474,10 +2511,15 @@
         } catch {
           /* 超采样失败不影响截图；若已 bump 则由 finally 恢复 */
           if (restoreSS) {
-            restoreSS();
+            restoreSS(true);
             restoreSS = null;
           }
         }
+      }
+      // 非超采样路径（或 bump 失败回退）补一次渲染；bump 成功时已在目标分辨率渲染过
+      if (!rendered) {
+        forceRender(app);
+        rendered = true;
       }
       let fdOut = null;
       try {
@@ -2732,12 +2774,14 @@
     }
   }
 
-  // 快速模式的额外等待间隔（秒 → 毫秒）：面板可填 0.001–10 秒；
-  // 但截图前至少等待 120ms，确保动作/表情最后一帧与站点渲染完全落定，
-  // 避免 0.01 秒等极短等待截到过渡帧。
-  function fastDelayMs() {
+  // 快速模式的额外等待间隔（秒 → 毫秒）：面板可填 0.001–10 秒。
+  // 帧已冻结（模型暂停推进、表情已定格）时输出画面已经确定，只需让出一次事件循环
+  // 等待 GPU 提交，不再固定空等 120ms；未冻结（实时稳定）分支仍保留 120ms 落定时间。
+  const FROZEN_DELAY_FLOOR = 24;
+  const REALTIME_DELAY_FLOOR = 120;
+  function fastDelayMs(frozen) {
     const user = clamp(Math.round((Number(ui.optDelay.value) || 0.01) * 1000), 1, 10000);
-    return Math.max(120, user);
+    return Math.max(frozen ? FROZEN_DELAY_FLOOR : REALTIME_DELAY_FLOOR, user);
   }
 
   // 读取动作时长：解析站点资源里的 .mtn / .motion3.json（按模型缓存）
@@ -2834,17 +2878,24 @@
     };
   }
 
-  async function stabilize(state, signal, motionName, exprName) {
+  async function stabilize(state, signal, motionName, exprName, opts) {
     const app = state.handle.getApp && state.handle.getApp();
+    // 批量截图调用方随后会立即在 captureFrame 内按取景重新渲染并读取画布，
+    // 这里的收尾渲染会被完全覆盖，传 deferRender 可省掉每帧一次全量 WebGL 重绘。
+    const deferRender = !!(opts && opts.deferRender);
+    const renderIfNeeded = () => {
+      if (!deferRender) forceRender(app);
+    };
     // 预览/单帧下载没有保活泵：快速模式会回拨时钟，页面自己的渲染循环会把表情重置为默认值，
     // 因此这些场景统一走实时等待。
     if (ui.optFast.checked && keepAlive) {
-      const delay = fastDelayMs();
       const view = app && (app.view || app.canvas);
       // 冻结表情后必须保持暂停直到截图：模型一旦继续更新，表情参数会被默认值覆盖，
       // 表现就是“动作结束后表情跳回默认表情”。
       const ka = keepAlive;
       const freezeForCapture = !!(exprName && ka);
+      // 冻结帧只需极短让位；实时稳定分支保留较长落定时间
+      const delay = fastDelayMs(freezeForCapture);
       if (!motionName || !view) {
         // 表情文件的默认淡入/淡出为 500ms。m.update() 只累计时间，不能直接等 0.1 秒就截图；
         // 与动作一样推进内部时钟，确保惊讶等表情已经完整应用，而不是停在半睁眼的过渡帧。
@@ -2859,7 +2910,7 @@
             adv.restore();
           }
           if (delay > 0) await workerSleep(delay);
-          forceRender(app);
+          renderIfNeeded();
         } finally {
           if (resume && !freezeForCapture && keepAlive === ka) ka.paused = false;
         }
@@ -2948,7 +2999,7 @@
           // 保持暂停，渲染当前帧后直接交给调用方截图，期间不再更新模型；
           // 但用户设置的等待秒数必须在此生效（此前该分支直接 return，delay 被跳过）
           if (delay > 0) await workerSleep(delay);
-          forceRender(app);
+          renderIfNeeded();
           return;
         }
         // 恢复实时推进，等眨眼/余动彻底停下再截图，避免眼睛半睁等中间帧
@@ -2958,7 +3009,7 @@
         }
         await waitRealStable(state, signal, 1200);
         if (delay > 0) await workerSleep(delay);
-        forceRender(app);
+        renderIfNeeded();
       } finally {
         if (resume && !resumed && !freezeForCapture && keepAlive === ka) ka.paused = false;
       }
@@ -2966,7 +3017,7 @@
     }
     if (state.handle.waitUntilStable) {
       await Promise.race([state.handle.waitUntilStable(signal), workerSleep(15000)]);
-      forceRender(state.handle.getApp && state.handle.getApp());
+      renderIfNeeded();
     } else {
       await sleep(1000);
     }
@@ -2974,7 +3025,7 @@
     if (exprName) {
       await applyExpression(state, exprName);
       await workerSleep(1200);
-      forceRender(state.handle.getApp && state.handle.getApp());
+      renderIfNeeded();
     }
   }
 
@@ -3495,7 +3546,7 @@
             const t0 = Date.now();
             if (task.motion) state.handle.internalPlayMotion(task.motion);
             await applyExpression(state, task.expr);
-            await stabilize(state, tsig, task.motion, task.expr);
+            await stabilize(state, tsig, task.motion, task.expr, { deferRender: true });
             if (tsig.aborted) throw new Error('Cancelled');
             // 逐帧构图：每次截图都按当前画面重新测量轮廓并按比例截取
             blob = await captureFrame(state, outW, outH);
@@ -3594,6 +3645,7 @@
       clearInterval(progTimer);
       watchdog.stop();
       stopKeepAlive();
+      releaseHeldSS();
       releaseWakeLock();
       try {
         state.handle.internalReset && state.handle.internalReset();
@@ -4728,7 +4780,7 @@
                   const t0 = Date.now();
                   if (task.motion) state.handle.internalPlayMotion(task.motion);
                   await applyExpression(state, task.expr);
-                  await stabilize(state, tsig, task.motion, task.expr);
+                  await stabilize(state, tsig, task.motion, task.expr, { deferRender: true });
                   if (tsig.aborted) throw Error('Cancelled');
                   blob = await captureFrame(state, outW, outH);
                   if (blob && !isValidImageBlob(blob)) {
@@ -4879,6 +4931,7 @@
       clearInterval(progTimer);
       watchdog.stop();
       stopKeepAlive();
+      releaseHeldSS();
       releaseWakeLock();
       try { readPageState()?.handle?.internalReset?.(); } catch { /* 忽略 */ }
       run.active = false;
@@ -4934,6 +4987,26 @@
     } catch {
       /* 忽略 */
     }
+  }
+
+  const SCOPE_VALUES = ['cur_cur', 'cur_alle', 'alle_cur', 'all'];
+
+  // 范围选择改为四个常驻按钮；隐藏的 select 继续作为唯一状态源，兼容旧逻辑与偏好存储。
+  function syncScopeUI() {
+    if (!ui.scopeSel || !ui.scopeBtns) return;
+    const v = ui.scopeSel.value;
+    const disabled = !!ui.scopeSel.disabled;
+    ui.scopeBtns.forEach((b) => {
+      b.classList.toggle('on', b.dataset.scope === v);
+      b.disabled = disabled;
+    });
+  }
+
+  function selectScope(v) {
+    if (!ui.scopeSel || ui.scopeSel.disabled || !SCOPE_VALUES.includes(v)) return;
+    ui.scopeSel.value = v;
+    syncScopeUI();
+    ui.scopeSel.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   function mountPanel() {
@@ -5057,9 +5130,16 @@
           font-size:12px; font-weight:600; }
         .ghost:hover:not(:disabled) { color:var(--edp-accent); border-color:var(--edp-accent-line); background:var(--edp-accent-soft); }
         .scope-row { display:flex; gap:8px; align-items:stretch; }
-        .sel { flex:1; min-width:0; height:32px; border:1px solid var(--edp-accent-line); border-radius:10px;
-          background:var(--edp-card); color:var(--edp-text); font-size:12px; padding:0 8px; cursor:pointer; outline:none; }
-        .sel:focus { border-color:var(--edp-accent); box-shadow:0 0 0 3px var(--edp-accent-soft); }
+        .scope-grid { flex:1; min-width:0; display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:5px; }
+        .scope-grid button { min-width:0; height:32px; padding:2px; border:1px solid var(--edp-line); border-radius:9px;
+          background:var(--edp-card); color:var(--edp-muted); cursor:pointer; display:flex; flex-direction:column;
+          align-items:center; justify-content:center; line-height:1.1; transition:all .15s ease; }
+        .scope-grid button b { font-size:10px; font-weight:700; white-space:nowrap; }
+        .scope-grid button small { font-size:9px; opacity:.75; }
+        .scope-grid button:hover:not(:disabled) { border-color:var(--edp-accent-line); background:var(--edp-accent-soft); color:var(--edp-text); }
+        .scope-grid button.on { background:var(--edp-accent); color:#fff; border-color:var(--edp-accent); }
+        .scope-grid button.on small { opacity:.9; }
+        .scope-grid button:disabled { opacity:.45; cursor:not-allowed; }
         .scope-row .act { flex:none; width:64px; }
         .danger { background:rgba(220,38,38,.1); color:#dc2626; font-size:12px; height:32px; border-radius:10px; }
         .btn-row { display:flex; gap:8px; }
@@ -5251,7 +5331,13 @@
           <button class="act primary" id="btnSmart">智能匹配并生成</button>
           <button class="act secondary" id="btnPickChars">选择角色 / 服装</button>
           <div class="scope-row">
-            <select id="scopeSel" class="sel">
+            <div class="scope-grid" id="scopeBtns" role="group" aria-label="生成范围（快捷键 1-4）">
+              <button type="button" data-scope="cur_cur" title="当前动作 × 当前表情（快捷键 1）"><b>当前×当前</b><small></small></button>
+              <button type="button" data-scope="cur_alle" title="当前动作 × 全部表情（快捷键 2）"><b>当前×全部</b><small></small></button>
+              <button type="button" data-scope="alle_cur" title="全部动作 × 当前表情（快捷键 3）"><b>全部×当前</b><small></small></button>
+              <button type="button" data-scope="all" title="全部动作 × 全部表情（快捷键 4）"><b>全部×全部</b><small></small></button>
+            </div>
+            <select id="scopeSel" class="sel" hidden tabindex="-1">
               <option value="cur_cur" selected>当前动作 × 当前表情</option>
               <option value="cur_alle">当前动作 × 全部表情</option>
               <option value="alle_cur">全部动作 × 当前表情</option>
@@ -5340,6 +5426,7 @@
     ui.status = root.getElementById('status');
     ui.btnSmart = root.getElementById('btnSmart');
     ui.scopeSel = root.getElementById('scopeSel');
+    ui.scopeBtns = Array.from(root.querySelectorAll('#scopeBtns button'));
     ui.btnScope = root.getElementById('btnScope');
     ui.btnPreview = root.getElementById('btnPreview');
     ui.btnPickChars = root.getElementById('btnPickChars');
@@ -5353,6 +5440,18 @@
     document.addEventListener('keydown', (ev) => {
       // 只响应真实按键：内部关闭下拉时会派发合成的 Escape，不能误关选择器
       if (ev.isTrusted && ev.key === 'Escape' && ui.picker.classList.contains('open')) closePicker();
+      // 数字键 1-4 快速切换范围：仅在面板可见且焦点不在输入控件时生效
+      if (!ev.isTrusted || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (!ui.panel || ui.panel.classList.contains('collapsed')) return;
+      const target = ev.target;
+      const tag = target && target.tagName ? target.tagName.toLowerCase() : '';
+      if (['input', 'textarea', 'select'].includes(tag) || (target && target.isContentEditable)) return;
+      if (!ui.panel.contains(target) && target !== document.body && target !== document.documentElement) return;
+      const idx = ['1', '2', '3', '4'].indexOf(ev.key);
+      if (idx >= 0 && ui.scopeSel && !ui.scopeSel.disabled) {
+        selectScope(SCOPE_VALUES[idx]);
+        ev.preventDefault();
+      }
     });
     ui.preview = root.getElementById('preview');
     ui.previewLayer = root.getElementById('previewLayer');
@@ -5413,7 +5512,8 @@
     if (typeof prefs.mirrorV === 'boolean') ui.mirrorV.checked = prefs.mirrorV;
     if (prefs.outW) ui.optOutW.value = prefs.outW;
     if (prefs.outH) ui.optOutH.value = prefs.outH;
-    if (prefs.scope) ui.scopeSel.value = prefs.scope;
+    if (SCOPE_VALUES.includes(prefs.scope)) ui.scopeSel.value = prefs.scope;
+    syncScopeUI();
     syncSizePresets();
     syncComposeUI();
     syncComposePreviewSize();
@@ -5568,6 +5668,7 @@
       }
     });
     [ui.optZip, ui.optFast, ui.optDelay, ui.optPlain, ui.optZoom, ui.optAutoRetry, ui.optOutW, ui.optOutH, ui.scopeSel].forEach((el) => el.addEventListener('change', savePrefs));
+    ui.scopeBtns.forEach((b) => b.addEventListener('click', () => selectScope(b.dataset.scope)));
     [ui.optOutW, ui.optOutH].forEach((el) =>
       el.addEventListener('change', () => {
         syncSizePresets();
@@ -5913,7 +6014,7 @@
         try {
           if (p.m.motion) state.handle.internalPlayMotion(p.m.motion);
           await applyExpression(state, p.m.expr);
-          await stabilize(state, signal, p.m.motion, p.m.expr);
+          await stabilize(state, signal, p.m.motion, p.m.expr, { deferRender: true });
           if (signal.aborted) break;
           const blob = await captureFrame(state, tw, th);
           if (keepAlive && keepAlive.paused) keepAlive.paused = false;
@@ -5932,6 +6033,7 @@
         }
       }
     } finally {
+      releaseHeldSS();
       try { if (state.handle.internalReset) state.handle.internalReset(); } catch { /* 忽略 */ }
       if (ownKa) stopKeepAlive();
     }
@@ -6433,6 +6535,7 @@
     if (running) ui.prog.classList.add('open');
     ui.btnSmart.disabled = running;
     ui.scopeSel.disabled = running;
+    syncScopeUI();
     ui.btnScope.disabled = running;
     ui.btnPickChars.disabled = running;
     ui.btnPreview.disabled = running;
@@ -6469,6 +6572,7 @@
       if (ui.status.textContent !== t) ui.status.textContent = t;
       ui.btnSmart.disabled = true;
       ui.scopeSel.disabled = true;
+      syncScopeUI();
       ui.btnScope.disabled = true;
       return;
     }
@@ -6493,7 +6597,16 @@
     ui.btnScope.disabled = disabled;
     ui.btnPickChars.disabled = busy || matching;
     ui.btnPreview.disabled = busy || matching;
-    // 选项文本带上数量；仅在文本变化时写 DOM，减少重排
+    // 按钮上直接显示数量；仅在文本变化时写 DOM，减少重排
+    const counts = ['', exprN ? `${exprN}` : '无表情', `${motionN}`, exprN ? `${motionN * exprN}` : `${motionN}`];
+    if (ui.scopeBtns) {
+      ui.scopeBtns.forEach((b, i) => {
+        const small = b.querySelector('small');
+        if (small && small.textContent !== counts[i]) small.textContent = counts[i];
+      });
+    }
+    syncScopeUI();
+    // 隐藏 select 的文本也保持同步，兼容偏好存储与旧逻辑
     const opts = ui.scopeSel.options;
     const t1 = exprN ? `当前动作 × 全部表情（${exprN}）` : '当前动作（无表情）';
     const t2 = `全部动作 × 当前表情（${motionN}）`;

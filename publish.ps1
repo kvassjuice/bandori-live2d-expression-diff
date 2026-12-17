@@ -1,6 +1,6 @@
 ﻿# 发布脚本：升级版本号 -> 语法检查 -> 提交 -> 推送（如有远端）
-# GitHub 备份仓库已删除，分发以 Greasy Fork / OpenUserJS 为准：
-#   推送后若仍绑定 webhook 会自动同步；无远端时需手动将 .user.js 上传到两站更新版本
+# 分发渠道：GitHub Pages 分发主页（docs/index.html）、Greasy Fork、OpenUserJS：
+#   推送后 GitHub 仓库与 Pages 自动更新；Greasy Fork / OpenUserJS 需手动上传 .user.js 更新版本
 #
 # 用法：
 #   ./publish.ps1                      # 仅提交并推送当前改动
