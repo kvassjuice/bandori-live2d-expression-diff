@@ -2,7 +2,7 @@
 
 [live2d.haneoka.org](https://live2d.haneoka.org/) 的用户脚本：批量生成 Live2D 动作 × 表情差分，自动截图、打包 ZIP。
 
-当前版本：**3.30.12**
+当前版本：**3.30.13**
 
 分发主页：**https://kvassjuice.github.io/bandori-live2d-expression-diff/**
 
@@ -22,6 +22,10 @@
 3. 打开站点[live2d.haneoka.org](https://live2d.haneoka.org/) ，右下角出现面板
 
 ## 更新日志
+
+### 3.30.13
+
+- GBP 胸像不再收敛到固定 30%~31%，改为按当前模型实测的胸下缘截取；Our Notes 口径不变
 
 ### 3.30.12
 

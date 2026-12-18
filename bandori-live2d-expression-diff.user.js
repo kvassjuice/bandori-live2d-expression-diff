@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.12
+// @version      3.30.13
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1117,13 +1117,12 @@
     const halfBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.22));
     const hipBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.44));
     let avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 16, 40);
+    // GBP 胸像必须落在实测胸下缘：保留解剖测量值，不再收敛到固定 30%~31%。
+    // 30%~31% 会把截断点抬到胸口上方，与「胸像截到胸部底」不符。
     let halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 5, 52);
     let halfbodyPct = clamp(((hipBottom - topRow) / personH) * 100, halfPct + 6, 68);
-    // 胸像收敛到 30%~31%（用户要求：人物在画面里更满、贴近胸像观感）；
-    // 头像必须比胸像更近，冲突时把头像压在胸像以下
-    halfPct = clamp(halfPct, 30, 31);
+    // 头像必须比胸像更近，冲突时把头像压在胸像以下；不再反向改写胸像
     if (avatarPct > halfPct - 3) avatarPct = Math.max(14, halfPct - 3);
-    if (halfbodyPct < halfPct + 6) halfbodyPct = clamp(halfPct + 6, 0, 68);
     // Our Notes 仍按旧口径（脸框下巴推算 + 固定收敛），只有 GBP 用上面的解剖定位
     const headHairS = fBot > topRow ? fBot - topRow : 0;
     let avatarPctLegacy = 22;
@@ -5314,7 +5313,7 @@
           <div class="compose-panel" id="composePanel">
             <div class="compose-modes" id="composeModes">
               <button type="button" data-mode="avatar" title="头部特写：发顶到下巴，约 22% 全身高；帽子可超出画框">头像</button>
-              <button type="button" data-mode="half" class="on" title="胸像：发顶到胸口，约 27%~31% 全身高；帽子可超出画框">胸像</button>
+              <button type="button" data-mode="half" class="on" title="胸像：发顶到胸下缘，按当前模型身高比例实测；帽子可超出画框">胸像</button>
               <button type="button" data-mode="halfbody" title="半身像：发顶到腰胯，固定 50% 截取比例；可用滑块微调">半身像</button>
               <button type="button" data-mode="full" title="全身像：完整人物，100% 截取；滑块往下拖可裁剪">全身像</button>
             </div>
