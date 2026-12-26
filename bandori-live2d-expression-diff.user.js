@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BanG Dream! Live2D 差分助手：动作×表情批量匹配
 // @namespace    https://github.com/kvassjuice/bandori-live2d-expression-diff
-// @version      3.30.13
+// @version      3.31.0
 // @description  为 live2d.haneoka.org 批量生成动作×表情差分并打包 ZIP。
 // @author       kvassjuice
 // @match        https://live2d.haneoka.org/*
@@ -1117,9 +1117,9 @@
     const halfBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.22));
     const hipBottom = Math.min(maxY, shoulderRow + Math.round(torsoHS * 0.44));
     let avatarPct = clamp(((avatarBottom - topRow) / personH) * 100, 16, 40);
-    // GBP 胸像必须落在实测胸下缘：保留解剖测量值，不再收敛到固定 30%~31%。
-    // 30%~31% 会把截断点抬到胸口上方，与「胸像截到胸部底」不符。
-    let halfPct = clamp(((halfBottom - topRow) / personH) * 100, avatarPct + 5, 52);
+    // GBP 胸像以实测胸下缘为基准，再按用户反馈把比例略微上提（画面里人物稍小一点）。
+    // halfBottom 对应胸下缘；+2% 身高让截断点落在胸下缘略下方，不再收敛到固定 30%~31%。
+    let halfPct = clamp(((halfBottom - topRow) / personH) * 100 + 2, avatarPct + 5, 52);
     let halfbodyPct = clamp(((hipBottom - topRow) / personH) * 100, halfPct + 6, 68);
     // 头像必须比胸像更近，冲突时把头像压在胸像以下；不再反向改写胸像
     if (avatarPct > halfPct - 3) avatarPct = Math.max(14, halfPct - 3);
@@ -4981,6 +4981,9 @@
           x: Math.round(rect.left),
           y: Math.round(rect.top),
           pv: pvPos,
+          mb: mbPos,
+          mbHidden: !!(ui.motionBar && ui.motionBar.classList.contains('hidden')),
+          mbCollapsed: !!(ui.motionBar && ui.motionBar.classList.contains('collapsed')),
         })
       );
     } catch {
@@ -5278,6 +5281,21 @@
         .panel-ft a { color:var(--edp-muted); text-decoration:none; font-weight:700; letter-spacing:.01em; }
         .panel-ft a:hover { color:var(--edp-accent); text-decoration:underline; }
         .panel-ft .sep { opacity:.45; }
+        .motion-bar { position:fixed; right:330px; bottom:16px; width:270px; z-index:2147483002; display:flex; flex-direction:column;
+          border-radius:14px; background:var(--edp-bg); color:var(--edp-text); border:1px solid var(--edp-line);
+          box-shadow:var(--edp-shadow); overflow:hidden; backdrop-filter:blur(10px); }
+        .motion-bar.hidden { display:none; }
+        .motion-bar .mb-hd { display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:move; user-select:none;
+          background:var(--edp-accent-soft); border-bottom:1px solid var(--edp-line); }
+        .motion-bar .mb-hd b { font-size:12px; color:var(--edp-accent); font-weight:700; }
+        .motion-bar .mb-bd { display:flex; flex-direction:column; gap:6px; padding:9px; }
+        .motion-bar.collapsed .mb-bd { display:none; }
+        .motion-bar .mb-sel { width:100%; height:30px; border:1px solid var(--edp-accent-line); border-radius:8px;
+          background:var(--edp-card); color:var(--edp-text); font-size:11px; padding:0 6px; }
+        .motion-bar .mb-btns { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+        .motion-bar .mb-btns .act { height:30px; padding:0 8px; font-size:11px; border-radius:9px; }
+        .motion-bar .mb-btns #mbPlay { grid-column:1 / -1; }
+        @media (max-width:760px) { .motion-bar { right:16px; bottom:16px; width:min(270px, calc(100vw - 32px)); } }
       </style>
       <div class="panel" id="panel">
         <div class="hd" id="hd">
@@ -5384,6 +5402,21 @@
           <a href="https://openuserjs.org/scripts/kvassjuice/BanG_Dream!_Live2D_%E5%B7%AE%E5%88%86%E5%8A%A9%E6%89%8B%EF%BC%9A%E5%8A%A8%E4%BD%9C%C3%97%E8%A1%A8%E6%83%85%E6%89%B9%E9%87%8F%E5%8C%B9%E9%85%8D" target="_blank" rel="noopener noreferrer" title="OpenUserJS 分发页">OpenUserJS</a>
         </div>
       </div>
+      <div class="motion-bar" id="motionBar">
+        <div class="mb-hd" id="mbHd">
+          <span class="dot"></span><b>动作控制</b><span class="sp"></span>
+          <button class="mini" id="mbRefresh" title="刷新动作列表并跟随当前动作">↻</button>
+          <button class="mini" id="mbToggle" title="收起/展开">–</button>
+        </div>
+        <div class="mb-bd" id="mbBd">
+          <select class="mb-sel" id="mbMotion" title="选择要播放的模型动作"></select>
+          <div class="mb-btns">
+            <button type="button" class="act primary" id="mbPlay" data-tip="播放选中的模型动作">▶ 播放动作</button>
+            <button type="button" class="act secondary" id="mbPause" data-tip="暂停/继续模型动作">⏸ 暂停</button>
+            <button type="button" class="act secondary" id="mbShot" data-tip="按当前构图截取模型当前帧并下载 PNG">📷 截当前帧</button>
+          </div>
+        </div>
+      </div>
       <div class="picker" id="picker">
         <div class="pk-card">
           <div class="pk-hd">选择角色 / 服装<span class="sp" style="flex:1"></span>
@@ -5484,6 +5517,14 @@
     ui.optOutW = root.getElementById('optOutW');
     ui.optOutH = root.getElementById('optOutH');
     ui.sizePresets = root.getElementById('sizePresets');
+    ui.motionBar = root.getElementById('motionBar');
+    ui.mbHd = root.getElementById('mbHd');
+    ui.mbMotion = root.getElementById('mbMotion');
+    ui.mbPlay = root.getElementById('mbPlay');
+    ui.mbPause = root.getElementById('mbPause');
+    ui.mbShot = root.getElementById('mbShot');
+    ui.mbRefresh = root.getElementById('mbRefresh');
+    ui.mbToggle = root.getElementById('mbToggle');
     const syncSizePresets = () => {
       if (!ui.sizePresets) return;
       const w = ui.optOutW.value;
@@ -5526,6 +5567,11 @@
     if (prefs.pv && Number.isFinite(prefs.pv.x) && Number.isFinite(prefs.pv.y) && Number.isFinite(prefs.pv.w) && Number.isFinite(prefs.pv.h)) {
       pvPos = { x: prefs.pv.x, y: prefs.pv.y, w: prefs.pv.w, h: prefs.pv.h };
     }
+    if (prefs.mb && Number.isFinite(prefs.mb.x) && Number.isFinite(prefs.mb.y)) {
+      mbPos = { x: prefs.mb.x, y: prefs.mb.y, w: prefs.mb.w || 270 };
+    }
+    if (prefs.mbHidden) ui.motionBar.classList.add('hidden');
+    if (prefs.mbCollapsed) ui.motionBar.classList.add('collapsed');
     if (prefs.collapsed) {
       ui.panel.classList.add('collapsed');
       root.getElementById('btnCollapse').textContent = '+';
@@ -5784,10 +5830,187 @@
         savePrefs();
       });
     }
+
+    // 可拖拽动作控制条：按住标题栏自由拖动，位置随偏好持久化
+    if (ui.mbHd) {
+      ui.mbHd.style.cursor = 'move';
+      ui.mbHd.style.userSelect = 'none';
+      let mbDrag = null;
+      ui.mbHd.addEventListener('pointerdown', (ev) => {
+        if (ev.target.closest('.mini')) return;
+        const bar = ui.motionBar;
+        const r = bar.getBoundingClientRect();
+        bar.style.left = `${r.left}px`;
+        bar.style.top = `${r.top}px`;
+        bar.style.right = 'auto';
+        bar.style.bottom = 'auto';
+        bar.style.width = `${r.width}px`;
+        mbDrag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top };
+        ui.mbHd.setPointerCapture(ev.pointerId);
+      });
+      ui.mbHd.addEventListener('pointermove', (ev) => {
+        if (!mbDrag) return;
+        ui.motionBar.style.left = `${clamp(ev.clientX - mbDrag.dx, 0, window.innerWidth - 80)}px`;
+        ui.motionBar.style.top = `${clamp(ev.clientY - mbDrag.dy, 0, window.innerHeight - 40)}px`;
+      });
+      ui.mbHd.addEventListener('pointerup', () => {
+        if (!mbDrag) return;
+        mbDrag = null;
+        const r = ui.motionBar.getBoundingClientRect();
+        mbPos = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width) };
+        savePrefs();
+      });
+    }
+    if (ui.mbPlay) ui.mbPlay.addEventListener('click', () => playMotionBar());
+    if (ui.mbPause) ui.mbPause.addEventListener('click', () => toggleMotionBarPause());
+    if (ui.mbShot) ui.mbShot.addEventListener('click', () => captureMotionBarFrame());
+    if (ui.mbRefresh) ui.mbRefresh.addEventListener('click', () => {
+      mbState.modelKey = '';
+      syncMotionBar();
+    });
+    if (ui.mbToggle) ui.mbToggle.addEventListener('click', () => {
+      ui.motionBar.classList.toggle('collapsed');
+      ui.mbToggle.textContent = ui.motionBar.classList.contains('collapsed') ? '+' : '–';
+      savePrefs();
+    });
   }
 
   // 预览匹配浮层位置：默认在主面板另一侧；用户拖动过则恢复拖动位置（可自由拖动）
   let pvPos = null;
+  let mbPos = null;
+  const mbState = { modelKey: '' };
+
+  function motionBarBusy() {
+    return !!(run.active || matching || previewBusy);
+  }
+
+  function syncMotionBar(stateArg) {
+    if (!ui.motionBar || !ui.mbMotion) return null;
+    const busy = motionBarBusy();
+    let state = stateArg || null;
+    if (!state) {
+      try { state = readPageState(); } catch { state = null; }
+    }
+    for (const b of [ui.mbPlay, ui.mbPause, ui.mbShot]) {
+      if (!b) continue;
+      b.disabled = busy || !state;
+      b.title = busy ? '批量生成中暂不可用' : (!state ? '模型未就绪' : (b.dataset.tip || ''));
+    }
+    if (ui.mbPause) {
+      const label = (keepAlive && keepAlive.paused) ? '▶ 继续' : '⏸ 暂停';
+      if (ui.mbPause.textContent !== label) ui.mbPause.textContent = label;
+    }
+    if (!state) return null;
+    const names = Object.keys(state.motions || {});
+    const key = `${state.selectedModel || ''}::${names.length}`;
+    if (mbState.modelKey !== key || !ui.mbMotion.options.length) {
+      const cur = currentMotionName(state) || '';
+      ui.mbMotion.textContent = '';
+      const idle = document.createElement('option');
+      idle.value = '';
+      idle.textContent = '标准待机（停止动作）';
+      ui.mbMotion.appendChild(idle);
+      for (const n of names) {
+        const o = document.createElement('option');
+        o.value = n;
+        o.textContent = n;
+        ui.mbMotion.appendChild(o);
+      }
+      ui.mbMotion.value = names.includes(cur) ? cur : '';
+      mbState.modelKey = key;
+    }
+    return state;
+  }
+
+  function ensureMotionKeepAlive(state, resume = true) {
+    if (!state || !state.handle) return null;
+    if (!keepAlive) {
+      startKeepAlive(
+        state.handle.getApp && state.handle.getApp(),
+        () => {
+          try { return state.handle.getModels ? state.handle.getModels() : []; }
+          catch { return []; }
+        }
+      );
+      if (keepAlive) keepAlive.paused = !resume;
+    } else if (resume) {
+      keepAlive.paused = false;
+    }
+    return keepAlive;
+  }
+
+  async function playMotionBar() {
+    if (motionBarBusy()) return;
+    const state = syncMotionBar();
+    if (!state) {
+      showFailure('模型未就绪，无法播放动作', playMotionBar, '播放动作');
+      return;
+    }
+    try {
+      const ka = ensureMotionKeepAlive(state);
+      const name = ui.mbMotion ? ui.mbMotion.value : '';
+      if (name && typeof state.handle.internalPlayMotion === 'function') {
+        state.handle.internalPlayMotion(name);
+      } else {
+        const models = state.handle.getModels ? state.handle.getModels() : [];
+        for (const m of models) {
+          const mm = m && m.internalModel && m.internalModel.motionManager;
+          if (mm && typeof mm.stopAllMotions === 'function') mm.stopAllMotions();
+        }
+      }
+      if (ka) ka.paused = false;
+      forceRenderViewer();
+      clearFailure();
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      showFailure('播放动作失败：' + msg, playMotionBar, '播放动作');
+    }
+    syncMotionBar(state);
+  }
+
+  function toggleMotionBarPause() {
+    if (motionBarBusy()) return;
+    const state = syncMotionBar();
+    if (!state) return;
+    const ka = ensureMotionKeepAlive(state, false);
+    if (!ka) return;
+    ka.paused = !ka.paused;
+    if (!ka.paused) forceRenderViewer();
+    syncMotionBar(state);
+  }
+
+  async function captureMotionBarFrame() {
+    if (motionBarBusy()) return;
+    const state = syncMotionBar();
+    if (!state) return;
+    if (ui.mbShot) ui.mbShot.disabled = true;
+    try {
+      const { w, h } = getOutputSize();
+      const blob = await captureFrame(state, w, h);
+      if (!blob) throw new Error('当前帧截图为空');
+      const motion = ui.mbMotion ? ui.mbMotion.value : '';
+      const tag = motion ? `_${sanitize(motion)}` : '_待机';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      downloadBlob(blob, `${sanitize(state.selectedModel)}_当前帧${tag}_${stamp}`);
+      clearFailure();
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      showFailure('截取当前帧失败：' + msg, captureMotionBarFrame, '截取当前帧');
+    } finally {
+      syncMotionBar(state);
+    }
+  }
+
+  function positionMotionBar() {
+    if (!ui.motionBar || !mbPos) return;
+    const st = ui.motionBar.style;
+    st.left = `${clamp(mbPos.x, 0, window.innerWidth - 80)}px`;
+    st.top = `${clamp(mbPos.y, 0, window.innerHeight - 40)}px`;
+    st.right = 'auto';
+    st.bottom = 'auto';
+    st.width = `${clamp(mbPos.w || 270, 220, Math.max(220, window.innerWidth - 16))}px`;
+  }
+
   function positionPreviewLayer() {
     if (!ui.previewLayer || !ui.host) return;
     if (pvPos) {
@@ -6620,6 +6843,8 @@
   function init() {
     if (document.getElementById('edp-host-marker')) return;
     mountPanel();
+    positionMotionBar();
+    syncMotionBar();
     const marker = document.createElement('div');
     marker.id = 'edp-host-marker';
     marker.style.display = 'none';
@@ -6660,6 +6885,11 @@
     // 降低轮询频率，并在浏览器空闲时再扫描，避免页面打开时与站点渲染抢主线程
     const tickRefresh = () => {
       if (document.hidden) return;
+      try {
+        syncMotionBar();
+      } catch {
+        /* 忽略 */
+      }
       try {
         ensureSquareViewer();
       } catch {
